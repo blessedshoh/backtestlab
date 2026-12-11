@@ -1,0 +1,104 @@
+"""One day's constant-maturity returns, on hand-built Treasury days (no files)."""
+
+import math
+from datetime import date
+
+import numpy as np
+from bondlab.data.treasury import Tenor, TreasuryDay
+from bondlab.instruments.fixed_rate_bond import FixedRateBond
+from bondlab.pricing.curve_pricing import remaining_leg
+
+from backtestlab.market import day_returns
+from backtestlab.universe import UNIVERSE
+
+FRIDAY = date(2026, 12, 11)
+MONDAY = date(2026, 12, 14)
+TUESDAY = date(2026, 12, 15)
+BASE = (0.040, 0.041, 0.042, 0.043, 0.0435, 0.044, 0.0445, 0.045)
+
+
+def _day(day: date, levels: tuple[float, ...], drop: tuple[Tenor, ...] = ()) -> TreasuryDay:
+    return TreasuryDay(
+        day=day, yields={t: y for t, y in zip(UNIVERSE, levels, strict=True) if t not in drop}
+    )
+
+
+def test_unchanged_curve_has_no_rate_return() -> None:
+    result = day_returns(_day(MONDAY, BASE), _day(TUESDAY, BASE))
+    assert result.rates == (0.0,) * len(UNIVERSE)
+    assert result.total == result.carry_roll
+
+
+def test_parts_add_up() -> None:
+    rng = np.random.default_rng(7)
+    shifted = tuple(float(y + s) for y, s in zip(BASE, rng.normal(0.0, 5e-4, 8), strict=True))
+    result = day_returns(_day(MONDAY, BASE), _day(TUESDAY, shifted))
+    for total, carry, rates in zip(result.total, result.carry_roll, result.rates, strict=True):
+        assert abs(total - (carry + rates)) <= 1e-15
+    assert any(abs(r) > 1e-6 for r in result.rates)
+
+
+def test_parallel_rise_loses_about_dv01_per_bp() -> None:
+    """A +1 bp rise in every par yield loses DV01 per bp, scaled by the par/zero basis.
+
+    ``dv01`` is the price change per 1 bp of *continuous zero rate*, but the shift here is
+    1 bp of *semiannual par yield*. On a flat curve ``y = 2(exp(z/2) - 1)``, so
+    ``dz = dy / (1 + y/2)``: for a 4-5% curve a 1 bp par rise is about 0.979 bp of zero
+    rise, a 2.1% effect that alone would break the brief's 2% bound at the 1 Yr point
+    (observed 2.3%). The expected return is therefore ``-dv01 / (1 + y/2)``, within 1%
+    (curvature, bills read as simple rates, and convexity are the residual).
+    """
+    up = tuple(y + 1e-4 for y in BASE)
+    result = day_returns(_day(MONDAY, BASE), _day(TUESDAY, up))
+    for tenor, rates, dv01 in zip(UNIVERSE, result.rates, result.dv01, strict=True):
+        if tenor.is_bill:
+            continue
+        assert dv01 > 0.0
+        expected = -dv01 / (1.0 + BASE[UNIVERSE.index(tenor)] / 2.0)
+        assert abs(rates - expected) <= 0.01 * dv01, tenor.label
+
+
+def test_par_bond_carries_its_coupon_over_a_weekend() -> None:
+    """A par note on a flat 5% curve earns its coupon accrual, and flat means no roll-down.
+
+    The brief's naive value ``0.05 * 3/365`` (4.110e-4) is not achievable to 5e-6: the
+    measured carry is about 3.99e-4. The cause is the business-day convention, not the
+    accrual. ``curve_same`` is the unchanged flat curve re-dated to Monday, so its pillars
+    are Monday-issued par notes, whose coupon dates fall on the 14th (adjusted Following,
+    SIFMA), while Friday's note pays on the 11th (adjusted). The Monday twin prices at
+    exactly 100 on that curve, so Friday's note is worth, flow by flow,
+    ``pv_k * (exp(z * shift_k / 365) - 1)`` more, where ``shift_k`` is the number of days
+    its flow is earlier than the twin's (1 to 5 days, not always 3) and ``z = 2 ln 1.025``
+    is the flat continuous rate of a 5% semiannual par curve; ``pv_k = c_k / 1.025**k``.
+    Summing gives 3.996e-4 (the figure to 1e-6 is used here). Flat curve: no roll-down.
+    """
+    flat = (0.05,) * 8
+    result = day_returns(_day(FRIDAY, flat), _day(MONDAY, flat))
+    ten_year = UNIVERSE.index(next(t for t in UNIVERSE if t.label == "10 Yr"))
+    friday = FixedRateBond.us_treasury(
+        issue_date=FRIDAY, maturity_date=date(2036, 12, 11), coupon_rate=0.05
+    )
+    twin = FixedRateBond.us_treasury(
+        issue_date=MONDAY, maturity_date=date(2036, 12, 14), coupon_rate=0.05
+    )
+    z = 2.0 * math.log(1.025)
+    expected = 0.0
+    for k, (mine, theirs) in enumerate(
+        zip(remaining_leg(friday, MONDAY).flows, remaining_leg(twin, MONDAY).flows, strict=True),
+        start=1,
+    ):
+        shift = (theirs.payment_date - mine.payment_date).days
+        expected += mine.amount / 1.025 ** min(k, 20) * (math.exp(z * shift / 365) - 1.0)
+    expected /= 100.0
+    assert abs(expected - 0.05 * 3 / 365) < 2e-5  # same order as the naive figure
+    assert abs(result.carry_roll[ten_year] - expected) <= 1e-6
+    assert abs(result.funding - 0.05 * 3 / 365) <= 1e-15
+
+
+def test_missing_tenor_is_nan_and_others_are_not() -> None:
+    seven = next(t for t in UNIVERSE if t.label == "7 Yr")
+    result = day_returns(_day(MONDAY, BASE, drop=(seven,)), _day(TUESDAY, BASE))
+    index = UNIVERSE.index(seven)
+    for series in (result.total, result.carry_roll, result.rates, result.dv01):
+        assert math.isnan(series[index])
+        assert all(not math.isnan(v) for i, v in enumerate(series) if i != index)
