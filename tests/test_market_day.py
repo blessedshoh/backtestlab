@@ -4,6 +4,7 @@ import math
 from datetime import date
 
 import numpy as np
+import pytest
 from bondlab.data.treasury import Tenor, TreasuryDay
 from bondlab.instruments.fixed_rate_bond import FixedRateBond
 from bondlab.pricing.curve_pricing import remaining_leg
@@ -102,3 +103,35 @@ def test_missing_tenor_is_nan_and_others_are_not() -> None:
     for series in (result.total, result.carry_roll, result.rates, result.dv01):
         assert math.isnan(series[index])
         assert all(not math.isnan(v) for i, v in enumerate(series) if i != index)
+
+
+def test_tomorrow_must_be_after_today() -> None:
+    with pytest.raises(ValueError, match="2026-12-15"):
+        day_returns(_day(TUESDAY, BASE), _day(MONDAY, BASE))
+    with pytest.raises(ValueError, match="must be after"):
+        day_returns(_day(MONDAY, BASE), _day(MONDAY, BASE))
+
+
+def test_funding_is_nan_without_the_three_month_yield_today() -> None:
+    three_month = next(t for t in UNIVERSE if t.label == "3 Mo")
+    result = day_returns(_day(MONDAY, BASE, drop=(three_month,)), _day(TUESDAY, BASE))
+    assert math.isnan(result.funding)
+    assert math.isnan(result.total[0])
+    assert all(not math.isnan(v) for v in result.total[1:])
+
+
+def test_tenor_missing_tomorrow_only_is_nan_in_that_column_alone() -> None:
+    five = next(t for t in UNIVERSE if t.label == "5 Yr")
+    result = day_returns(_day(MONDAY, BASE), _day(TUESDAY, BASE, drop=(five,)))
+    index = UNIVERSE.index(five)
+    for series in (result.total, result.carry_roll, result.rates, result.dv01):
+        assert math.isnan(series[index])
+        assert all(not math.isnan(v) for i, v in enumerate(series) if i != index)
+    assert not math.isnan(result.funding)
+
+
+def test_bill_dv01_is_positive() -> None:
+    result = day_returns(_day(MONDAY, BASE), _day(TUESDAY, BASE))
+    for tenor, dv01 in zip(UNIVERSE, result.dv01, strict=True):
+        if tenor.is_bill:
+            assert dv01 > 0.0, tenor.label
