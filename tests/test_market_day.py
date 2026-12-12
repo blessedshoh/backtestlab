@@ -4,8 +4,9 @@ Every test takes ``impl``, the module whose ``day_returns`` is checked: the engi
 ``backtestlab.market`` here, your ``exercises/returns.py`` in ``exercises/test_returns.py``.
 """
 
+import calendar
 import math
-from datetime import date
+from datetime import date, timedelta
 from typing import Protocol
 
 import numpy as np
@@ -147,6 +148,157 @@ def test_bill_dv01_is_positive(impl: MarketImpl) -> None:
     for tenor, dv01 in zip(UNIVERSE, result.dv01, strict=True):
         if tenor.is_bill:
             assert dv01 > 0.0, tenor.label
+
+
+def _percent_day(day: date, percents: tuple[float, ...]) -> TreasuryDay:
+    """Build a day of Treasury par yields given in percent, as the history stores them."""
+    return _day(day, tuple(p / 100.0 for p in percents))
+
+
+# Treasury par yields, percent, 3 Mo ... 10 Yr (Daily Treasury Par Yield Curve Rates, 1990).
+AUG_30_1990 = (7.70, 7.80, 7.83, 8.12, 8.31, 8.52, 8.77, 8.86)
+AUG_31_1990 = (7.63, 7.74, 7.76, 8.07, 8.26, 8.50, 8.77, 8.86)
+OCT_29_1990 = (7.38, 7.48, 7.48, 7.82, 8.01, 8.27, 8.54, 8.70)
+OCT_30_1990 = (7.37, 7.51, 7.48, 7.79, 8.02, 8.28, 8.56, 8.70)
+SIX_MONTH = UNIVERSE.index(next(t for t in UNIVERSE if t.label == "6 Mo"))
+
+
+@pytest.mark.edge
+@pytest.mark.parametrize(
+    ("today", "tomorrow", "label", "coupon_days", "bill_days"),
+    [
+        # 1990-08-30 -> 08-31: both notes mature 2000-08-31 (1997-08-31) and pay on month
+        # ends; the 08-30 one has a long first coupon to 1991-02-28, one day longer.
+        ((date(1990, 8, 30), AUG_30_1990), (date(1990, 8, 31), AUG_31_1990), "10 Yr", 1, 181),
+        ((date(1990, 8, 30), AUG_30_1990), (date(1990, 8, 31), AUG_31_1990), "7 Yr", 1, 181),
+        # 1990-10-29 -> 10-30: both mature 2000-10-31 with a long first coupon to 1991-04-30;
+        # the 10-29 one accrues one day more (2 days of the quasi-period 04-30..10-31).
+        ((date(1990, 10, 29), OCT_29_1990), (date(1990, 10, 30), OCT_30_1990), "10 Yr", 1, 182),
+    ],
+)
+def test_month_end_note_with_unchanged_yield_earns_one_extra_day_of_coupon(
+    impl: MarketImpl,
+    today: tuple[date, tuple[float, ...]],
+    tomorrow: tuple[date, tuple[float, ...]],
+    label: str,
+    coupon_days: int,
+    bill_days: int,
+) -> None:
+    """Defect D1, the brief's examples: the note's yield is unchanged, so it earns accrual.
+
+    Hand derivation. Near a month end both days' notes of a tenor mature on the same month
+    end and pay on month ends; today's has the longer first coupon. With the coupon ``c``
+    (percent) unchanged, its flows are tomorrow's par note's flows plus
+    ``c * coupon_days / (2 * 184)`` on the first coupon date: ACT/ACT (ICMA), the extra
+    day(s) fall in a quasi-period of 184 days (the last day of February or April to the
+    last day of August or October). That first coupon date is exactly the 6 Mo bill's
+    maturity from tomorrow, a pillar, so its discount factor from tomorrow is
+    ``1 / (1 + y6 * bill_days / 365)`` (a bill is a simple ACT/365 rate). Today's note is
+    a bootstrap instrument of today's curve, so ``P0 = 100``; tomorrow's twin is one of
+    tomorrow's, at 100. Hence ``total = c * coupon_days / 368 / (1 + y6 * bill_days/365)
+    / 100``, about one day's accrual. Built on the old code it was 0.00182 (10 Yr, 8.86 %
+    against 0.00024 of accrual) and -0.00135 for 1990-10-29.
+
+    The same holds for ``carry_roll`` on today's yields re-dated to tomorrow, with today's
+    6 Mo yield; tomorrow's curve and the re-dated one agree at this tenor, so ``rates`` is
+    the difference of the two discount factors only.
+    """
+    index = UNIVERSE.index(next(t for t in UNIVERSE if t.label == label))
+    coupon = today[1][index]
+    assert tomorrow[1][index] == coupon  # the yield is unchanged
+    result = impl.day_returns(_percent_day(*today), _percent_day(*tomorrow))
+    extra = coupon * coupon_days / 368.0 / 100.0
+    total = extra / (1.0 + tomorrow[1][SIX_MONTH] / 100.0 * bill_days / 365.0)
+    carry = extra / (1.0 + today[1][SIX_MONTH] / 100.0 * bill_days / 365.0)
+    # The bootstrap reprices every instrument to 1e-12 on a price of 100.
+    assert abs(result.total[index] - total) <= 1e-12
+    assert abs(result.carry_roll[index] - carry) <= 1e-12
+    assert abs(result.rates[index] - (total - carry)) <= 1e-12
+
+
+def _around_month_ends() -> list[tuple[date, date]]:
+    """Calendar-day pairs around every month end of 2024 and February 2023.
+
+    Each month gives 27th -> 28th (where a note moves to the month-end cycle), the day
+    before its last day -> the last day, and the last day -> the 1st. 2024 is a leap year
+    (Feb 28 -> 29 -> Mar 1); February 2023 adds Feb 27 -> 28 -> Mar 1 of a common year.
+    August and October 2024 add 28 -> 29 -> 30 (the brief's 1990 days), and three
+    Friday -> Monday (or Tuesday) gaps cross a month end. About 0.9 s a pair.
+    """
+    pairs: set[tuple[date, date]] = set()
+    for year, month in [(2023, 2), *((2024, m) for m in range(1, 13))]:
+        last = date(year, month, calendar.monthrange(year, month)[1])
+        pairs |= {
+            (date(year, month, 27), date(year, month, 28)),
+            (last - timedelta(days=1), last),
+            (last, last + timedelta(days=1)),
+        }
+    for month in (8, 10):
+        pairs |= {(date(2024, month, d), date(2024, month, d + 1)) for d in (28, 29)}
+    pairs |= {
+        (date(2024, 5, 31), date(2024, 6, 3)),  # Friday month end -> Monday
+        (date(2024, 8, 30), date(2024, 9, 3)),  # Friday 30th -> Tuesday after Labor Day
+        (date(2024, 11, 29), date(2024, 12, 2)),  # Friday 29th of a 30-day month -> Monday
+    }
+    return sorted(pairs)
+
+
+def _flat_tolerance(tenor: Tenor, days: int, *, february: bool) -> float:
+    """Return the bound of ``test_flat_unchanged_curve_earns_its_yield_across_month_ends``.
+
+    In units of one day of accrual, ``y / 365``. Derived in that test's docstring.
+    """
+    coupons = 0.0 if tenor.is_bill else 1.0 - 1.025 ** (-2 * tenor.months / 12)
+    return 0.05 * days + 3.0 * coupons + (1.0 if february and not tenor.is_bill else 0.0)
+
+
+@pytest.mark.edge
+def test_flat_unchanged_curve_earns_its_yield_across_month_ends(impl: MarketImpl) -> None:
+    """On a flat, unchanged 5 % curve every tenor earns about ``y * days / 365``.
+
+    The curve is 5 % plus 0.1 bp a pillar (5.000 %, 5.001 %, ... 5.007 %): exactly equal
+    par yields trip bondlab's MonotoneConvex 0/0 (``_curve_is_sound``) on some days and
+    give ``nan``, which would let cells escape the check.
+
+    Tolerance, in days of accrual ``a1 = y/365``; ``n`` is the calendar days held:
+
+    * ``0.05 n``, a share of the accrual itself, which covers: par versus zero
+      compounding (on a flat zero curve ``z`` anything returns ``exp(z n/365) - 1``, and a
+      5 % semiannual par curve has ``z = 2 ln 1.025 = 4.938 %``, 1.25 % below ``y``; the
+      bills, simple ACT/365, sit between); ACT/ACT (ICMA) paying ``c/2`` for 181 to 184
+      days (at most ``365/362 - 1 = 0.83 %``); a bill's simple rate (at most
+      ``y * 0.5 = 2.5 %`` for the 6 Mo); and the 0.1 bp steps (roll-down at most
+      ``9 years duration * 0.4 bp/yr / 365`` a day, 0.7 % of ``a1``).
+    * ``3 (1 - 1.025**(-2T))`` for a note of ``T`` years: payment dates roll Following on
+      the SIFMA calendar, at most 3 days late (a Friday holiday), and the principal is
+      not adjusted. So the held note's and tomorrow's pillar note's coupons are 0 to 3
+      days apart in lateness, which moves the note by at most 3 days of ``z`` on the
+      coupons' share of the par price, ``1 - DF(T) = 1 - 1.025**(-2T)``.
+      (``test_par_bond_carries_its_coupon_over_a_weekend``'s closed form is one case.)
+    * ``1`` for a note when today is in February: one note's life may hold a Feb 29 that
+      the other's lacks, for the same ``2T`` coupons (ACT/ACT pays ``c/2`` a half-year
+      however long), so its coupon per day differs by one day over the life: one day of
+      coupon on the price, ``a1``.
+
+    The defect this guards against (bondlab treating a month-end coupon date of a note
+    that does not mature on a month end as a long stub) adds one to three days of coupon
+    for *every* such coupon date: 0.9 to 7.7 days at 1 to 10 Yr on the old code (e.g.
+    2024-05-30 -> 05-31: +0.94, 1.9, 2.7, 4.3, 5.8, 7.7), each well above the bound
+    outside February (0.19 at 1 Yr to 1.21 at 10 Yr). On an unchanged curve the re-dated
+    curve is tomorrow's, so ``carry_roll`` equals ``total`` and ``rates`` is exactly 0.
+    """
+    levels = tuple(0.05 + 1e-5 * i for i in range(len(UNIVERSE)))
+    failures = []
+    for today, tomorrow in _around_month_ends():
+        result = impl.day_returns(_day(today, levels), _day(tomorrow, levels))
+        days = (tomorrow - today).days
+        assert result.rates == (0.0,) * len(UNIVERSE), today
+        assert result.carry_roll == result.total, today
+        for tenor, y, total in zip(UNIVERSE, levels, result.total, strict=True):
+            deviation = (total - y * days / 365) / (y / 365)
+            if not abs(deviation) <= _flat_tolerance(tenor, days, february=today.month == 2):
+                failures.append((today, tomorrow, tenor.label, round(deviation, 3)))
+    assert not failures, failures
 
 
 @pytest.mark.edge

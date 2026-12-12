@@ -1,7 +1,8 @@
 """Constant-maturity Treasury returns: one day split into carry-and-roll and rates.
 
 Each universe tenor is a par instrument issued on the day: a bill for six months or
-less, a par note otherwise (bondlab's reading of the Treasury's curve). Holding it from
+less, a par note otherwise (bondlab's reading of the Treasury's curve; notes issued from
+the 28th on follow the end-of-month cycle, see ``par_instrument``). Holding it from
 the close of day *t* to the close of day *t+1* is repriced on the discount curves of the
 two days.
 
@@ -15,6 +16,7 @@ References
 
 from __future__ import annotations
 
+import calendar
 import itertools
 import math
 from collections.abc import Sequence
@@ -22,14 +24,16 @@ from dataclasses import dataclass
 from datetime import date
 
 import numpy as np
+from bondlab.curves.bootstrap import BondQuote, BootstrapInstrument, DepositQuote, bootstrap
 from bondlab.curves.discount_curve import DiscountCurve
 from bondlab.curves.interpolation import MonotoneConvex
-from bondlab.data.treasury import TreasuryDay, treasury_curve
+from bondlab.data.treasury import Tenor, TreasuryDay
 from bondlab.instruments.base import Bond
 from bondlab.instruments.fixed_rate_bond import FixedRateBond
 from bondlab.instruments.zero_coupon import treasury_bill
 from bondlab.pricing.curve_pricing import dirty_price_from_curve, remaining_leg
 from bondlab.risk.bump import bond_curve_pricer, curve_dv01
+from bondlab.time.daycount import Act365Fixed
 from numpy.typing import NDArray
 
 from backtestlab.universe import UNIVERSE
@@ -37,6 +41,9 @@ from backtestlab.universe import UNIVERSE
 _SCHEME = MonotoneConvex()
 _FUNDING_TENOR = next(t for t in UNIVERSE if t.label == "3 Mo")
 _DAYS_IN_YEAR = 365
+# From this day of the month on, a note follows the end-of-month cycle (``par_instrument``).
+_EOM_CYCLE_FROM_DAY = 28
+_COUPON_MONTHS = 6
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,13 +81,137 @@ def _curve_is_sound(bond: Bond, curve: DiscountCurve, as_of: date) -> bool:
     )
 
 
+def _month_end_after(day: date, months: int) -> date:
+    """Return the last day of the month ``months`` calendar months after ``day``'s month."""
+    total = day.month - 1 + months
+    year, month = day.year + total // 12, total % 12 + 1
+    return date(year, month, calendar.monthrange(year, month)[1])
+
+
+def par_instrument(tenor: Tenor, issue: date, rate: float) -> Bond:
+    r"""Return the constant-maturity instrument of ``tenor`` issued at par on ``issue``.
+
+    A tenor of six months or less is a bill, ``treasury_bill`` maturing on
+    ``tenor.maturity_from(issue)`` (bondlab's reading of the Treasury curve). A longer one
+    is a semiannual note, ``FixedRateBond.us_treasury`` with coupon ``rate``, whose dates
+    depend on the issue day of the month :math:`d`:
+
+    * :math:`d \le 27`: it matures on ``tenor.maturity_from(issue)``, the same day of the
+      month, and pays on that day every six months. No coupon date is a month end.
+    * :math:`d \ge 28`: it follows the end-of-month cycle. It matures on the last day of
+      the maturity month and pays on the last day of every sixth month; its first coupon
+      is on the last day of the sixth month after issue. If ``issue`` is not itself a month
+      end, that first coupon is long by the one to three days from ``issue`` to the month
+      end, and pays those days at the full rate (ACT/ACT ICMA quasi-periods).
+
+    Why the split. bondlab 0.3.1 builds a note maturing on day :math:`d \ge 28` that is
+    not a month end (say 2000-08-30) with the backward dates 2000-02-29, 1999-08-30,
+    1999-02-28, ... and then, because each February date *is* a month end, treats each
+    period ending there as a long stub against the end-of-month quasi-period
+    (08-31 to 02-28): every such coupon is :math:`c/2 + c\,k/(2 \cdot 184)` instead of
+    :math:`c/2`, with :math:`k` the days from :math:`d` to the 31st. The same happens on
+    the 30th of 30-day months. A par note then carries one to three spurious days of
+    coupon on each such date (10 to 30 over a 10-year note), the curve that prices it at
+    par is distorted with it, and the constant-maturity return jumps at month ends
+    (defect D1: +0.18 % from 1990-08-30 to 08-31 for the 10 Yr with its yield unchanged,
+    against 0.024 % of accrual). With the rule above no period of a note is a false stub.
+
+    The month-end cycle is the Treasury's own for notes dated at a month end (the 2-, 5-
+    and 7-year notes are issued and mature on the last day of a month); from the 28th on,
+    it is the only cycle on which bondlab's backward dates and its accrual agree.
+
+    Raises
+    ------
+    ValueError
+        If ``tenor`` is a note whose length is not a whole number of half-years (every
+        Treasury note and bond tenor is a whole number of years).
+
+    References
+    ----------
+    .. [1] U.S. Department of the Treasury, *Uniform Offering Circular*, 31 CFR Part 356,
+       Appendix B (price and accrued-interest formulas for notes and bonds): a regular
+       half-year pays :math:`c/2` whatever its number of days, and a long first interest
+       period pays the extra days pro rata.
+    .. [2] ICMA, *Rule 251*: actual/actual accrual over notional (quasi-coupon) periods,
+       which is how bondlab prices the long first coupon.
+    .. [3] U.S. Department of the Treasury, *Treasury Yield Curve Methodology*: bills of
+       six months or less, par notes beyond.
+    """
+    if tenor.is_bill:
+        return treasury_bill(issue_date=issue, maturity_date=tenor.maturity_from(issue))
+    return _par_note(tenor, issue, rate)
+
+
+def _par_note(tenor: Tenor, issue: date, rate: float) -> FixedRateBond:
+    """Return ``par_instrument`` of a note tenor, typed as the note it is."""
+    if tenor.months % _COUPON_MONTHS:
+        msg = (
+            f"tenor {tenor.label!r} of {tenor.months} months is not a whole number of "
+            f"{_COUPON_MONTHS}-month coupon periods, so its note would start with a stub"
+        )
+        raise ValueError(msg)
+    if issue.day < _EOM_CYCLE_FROM_DAY:
+        return FixedRateBond.us_treasury(
+            issue_date=issue, maturity_date=tenor.maturity_from(issue), coupon_rate=rate
+        )
+    return FixedRateBond.us_treasury(
+        issue_date=issue,
+        maturity_date=_month_end_after(issue, tenor.months),
+        coupon_rate=rate,
+        first_coupon_date=_month_end_after(issue, _COUPON_MONTHS),
+    )
+
+
+def par_curve(day: TreasuryDay) -> DiscountCurve:
+    r"""Bootstrap the day's discount curve from its ``par_instrument``\s, under monotone convex.
+
+    Each published tenor is a pillar: a bill as a simple ACT/365 deposit at its yield, a
+    note as ``par_instrument`` at a clean price of 100 settling on the day. This is
+    bondlab's ``treasury_curve`` with the notes of ``par_instrument`` in place of
+    ``us_treasury(issue_date=day, maturity_date=tenor.maturity_from(day))``, so that the
+    curve and the bond held on it are the same instrument and no pillar carries bondlab's
+    false month-end stubs (see ``par_instrument``).
+
+    Raises
+    ------
+    ValueError
+        If the day has no yields; the message names the day.
+
+    References
+    ----------
+    .. [1] U.S. Department of the Treasury, *Treasury Yield Curve Methodology*: par
+       yields read from a monotone convex fit.
+    .. [2] Hagan, P. S. and West, G., "Interpolation Methods for Curve Construction",
+       *Applied Mathematical Finance* 13(2), 2006.
+    .. [3] U.S. Department of the Treasury, *Uniform Offering Circular*, 31 CFR Part 356,
+       Appendix B, Section I.B (bills of a half-year or less: simple ACT/365).
+    """
+    if not day.yields:
+        msg = f"{day.day} has no yields to build a curve from"
+        raise ValueError(msg)
+    instruments: list[BootstrapInstrument] = []
+    for tenor in sorted(day.yields, key=lambda t: t.sort_key):
+        rate = day.yields[tenor]
+        if tenor.is_bill:
+            maturity = tenor.maturity_from(day.day)
+            instruments.append(
+                DepositQuote(maturity_date=maturity, rate=rate, day_count=Act365Fixed())
+            )
+        else:
+            bond = _par_note(tenor, day.day, rate)
+            instruments.append(BondQuote(bond=bond, clean_price=100.0, settlement_date=day.day))
+    return bootstrap(
+        reference_date=day.day, day_count=Act365Fixed(), scheme=_SCHEME, instruments=instruments
+    )
+
+
 def day_returns(today: TreasuryDay, tomorrow: TreasuryDay) -> DayReturns:
     r"""Return the return of each universe tenor from the close of ``today`` to ``tomorrow``.
 
-    For a tenor present on both days, with the bond issued at par on day :math:`t`, and
-    :math:`P_0, P_1, P_{roll}` its dirty prices on day :math:`t`'s curve at :math:`t`, on
-    day :math:`t+1`'s curve at :math:`t+1`, and on the *unchanged* day-:math:`t` yields
-    re-dated to :math:`t+1`:
+    For a tenor present on both days, with the bond ``par_instrument(tenor, t, y_t)``
+    issued at par on day :math:`t`, and :math:`P_0, P_1, P_{roll}` its dirty prices on
+    day :math:`t`'s ``par_curve`` at :math:`t`, on day :math:`t+1`'s at :math:`t+1`, and
+    on the *unchanged* day-:math:`t` yields re-dated to :math:`t+1`:
 
     .. math::
         R = \frac{P_1}{P_0} - 1,\quad
@@ -115,9 +246,9 @@ def day_returns(today: TreasuryDay, tomorrow: TreasuryDay) -> DayReturns:
     same = TreasuryDay(day=tomorrow.day, yields=today.yields)
     # Scoped, not global: see ``_curve_is_sound`` for the bondlab 0/0 this guards against.
     with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
-        curve_0 = treasury_curve(today, _SCHEME).curve
-        curve_1 = treasury_curve(tomorrow, _SCHEME).curve
-        curve_same = treasury_curve(same, _SCHEME).curve
+        curve_0 = par_curve(today)
+        curve_1 = par_curve(tomorrow)
+        curve_same = par_curve(same)
 
     total: list[float] = []
     carry: list[float] = []
@@ -129,14 +260,7 @@ def day_returns(today: TreasuryDay, tomorrow: TreasuryDay) -> DayReturns:
                 series.append(math.nan)
             continue
         issue = today.day
-        maturity = tenor.maturity_from(issue)
-        bond: Bond = (
-            treasury_bill(issue_date=issue, maturity_date=maturity)
-            if tenor.is_bill
-            else FixedRateBond.us_treasury(
-                issue_date=issue, maturity_date=maturity, coupon_rate=today.yields[tenor]
-            )
-        )
+        bond = par_instrument(tenor, issue, today.yields[tenor])
         # The warning is silenced for these pricing calls only: the curves are checked
         # right after (``_curve_is_sound``) and the affected cells become nan.
         with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
