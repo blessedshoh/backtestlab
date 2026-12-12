@@ -69,10 +69,15 @@ Walkthroughs 04 and 05 (the luck tests) will follow in stage 2.
 
 ## Run it
 
+Installing the dependency groups needs pip 25.1 or later; a new virtual environment often
+comes with an older pip, so upgrade it first.
+
 ```
 python -m venv .venv
-.venv\Scripts\activate
-pip install -e . --group dev --group walkthroughs
+.venv\Scripts\activate              Windows
+source .venv/bin/activate           macOS and Linux
+python -m pip install --upgrade pip
+python -m pip install -e . --group dev --group walkthroughs
 ```
 
 ```
