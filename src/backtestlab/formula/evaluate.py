@@ -16,7 +16,6 @@ References
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
@@ -36,8 +35,9 @@ _ONE_MONTH = 1.0 / 12.0
 _PERCENT = 100.0
 _BROADCAST = {"y3m": 0, "y2": 3, "y5": 5, "y10": 7}
 _FACTORS = {"level": 0, "slope": 1, "curvature": 2}
-_CHUNK_CELLS = 2_000_000
+_CHUNK_CELLS = 100_000
 _MIN_POINTS = 2
+_DIRECT_WINDOW = 32  # up to here the windows are computed directly (exactly, and cheaply)
 _TIME_OPERATORS = frozenset(
     {"delay", "delta", "ts_mean", "ts_std", "ts_zscore", "ts_rank", "ts_sum"}
 )
@@ -122,47 +122,153 @@ def _field(name: str, ctx: _Context) -> Array:
     return out
 
 
-def _rolling(x: Array, window: int, fn: Callable[[Array], Array]) -> Array:
-    """Apply ``fn`` to each trailing window; ``nan`` while short or if it holds a ``nan``."""
+def _unusable(x: Array, window: int) -> NDArray[np.bool_]:
+    """Mark the cells whose trailing window is short or holds a ``nan``; O(D) by counting."""
+    days, m = x.shape
+    bad = np.ones((days, m), dtype=bool)
+    if days >= window:
+        counts = np.vstack([np.zeros((1, m), dtype=np.int64), np.cumsum(np.isnan(x), axis=0)])
+        bad[window - 1 :] = (counts[window:] - counts[:-window]) > 0
+    return bad
+
+
+def _window_moments(x: Array, window: int) -> tuple[Array, Array, Array]:
+    r"""Return ``(s1, s2, centre)``: trailing-window sums of :math:`x-c` and :math:`(x-c)^2`.
+
+    O(D) and accurate. The rows are cut into blocks of ``window`` rows. Each block has its own
+    centre :math:`c`, the last finite value before the block (known before any of its rows),
+    and prefix sums inside the block. A window ending in block *b* is a prefix of block *b* plus
+    a suffix of block *b-1*; the suffix is moved to the centre of block *b* with
+    :math:`\sum (x-c')=\sum (x-c)+nd` and :math:`\sum (x-c')^2=\sum (x-c)^2+2d\sum (x-c)+nd^2`,
+    :math:`d=c-c'`. The centre is never more than about two windows of drift from the data,
+    so the sums stay small and cancellation in :math:`S_2-S_1^2/w` stays near machine
+    precision (a single global cumulative sum lost digits when the level wandered).
+    Cells whose window is short or holds a ``nan`` are garbage; the caller masks them.
+    """
+    days, m = x.shape
+    blocks = -(-days // window)
+    finite = np.isfinite(x)
+    rows = np.arange(days)[:, None]
+    last = np.maximum.accumulate(np.where(finite, rows, -1), axis=0)  # last finite row so far
+    filled = np.where(last >= 0, x[np.maximum(last, 0), np.arange(m)], 0.0)
+    centre = filled[np.maximum(np.arange(blocks) * window - 1, 0)]  # (blocks, M)
+    centre_rows = np.repeat(centre, window, axis=0)[:days]
+    padded = np.zeros((blocks * window, m))
+    padded[:days] = np.where(finite, x - centre_rows, 0.0)
+    v = padded.reshape(blocks, window, m)
+    prefix1, prefix2 = np.cumsum(v, axis=1), np.cumsum(v * v, axis=1)
+    zero = np.zeros((blocks, 1, m))
+    suffix1 = np.concatenate([np.flip(np.cumsum(np.flip(v, 1), axis=1), 1), zero], axis=1)
+    suffix2 = np.concatenate([np.flip(np.cumsum(np.flip(v * v, 1), axis=1), 1), zero], axis=1)
+    # rows i of block b: the earlier block contributes its positions i+1..window-1
+    tail1 = np.zeros_like(prefix1)
+    tail2 = np.zeros_like(prefix2)
+    tail1[1:] = suffix1[:-1, 1:]
+    tail2[1:] = suffix2[:-1, 1:]
+    shift = np.zeros((blocks, 1, m))
+    shift[1:, 0] = centre[:-1] - centre[1:]
+    count: Array = (window - 1 - np.arange(window, dtype=np.float64))[None, :, None]
+    s1: Array = prefix1 + tail1 + count * shift
+    s2: Array = prefix2 + tail2 + 2.0 * shift * tail1 + count * shift * shift
+    return (
+        s1.reshape(-1, m)[:days],
+        s2.reshape(-1, m)[:days],
+        centre_rows,
+    )
+
+
+def _constant_window(x: Array, window: int) -> NDArray[np.bool_]:
+    """Mark the cells whose last ``window`` values are all exactly equal; O(D).
+
+    A run of equal values is found from the last index where the value changed.
+    """
+    days = x.shape[0]
+    index = np.arange(days)[:, None]
+    changed = np.ones(x.shape, dtype=bool)
+    changed[1:] = x[1:] != x[:-1]
+    start = np.maximum.accumulate(np.where(changed, index, 0), axis=0)
+    return (index - start + 1) >= window
+
+
+def _direct_operator(name: str, x: Array, window: int) -> Array:
+    """``ts_sum``, ``ts_mean``, ``ts_std`` or ``ts_zscore`` straight from each short window."""
+    out = np.full(x.shape, np.nan)
+    if window == 1 and name in {"ts_std", "ts_zscore"}:
+        return out
+    if x.shape[0] >= window:
+        block = sliding_window_view(x, window, axis=0)  # (D - w + 1, M, w)
+        mean = block.mean(axis=-1)
+        std = (
+            np.where(block.max(axis=-1) == block.min(axis=-1), 0.0, block.std(axis=-1, ddof=1))
+            if window > 1
+            else np.zeros(mean.shape)
+        )
+        positive = std > 0.0
+        z = np.where(positive, (block[..., -1] - mean) / np.where(positive, std, 1.0), np.nan)
+        out[window - 1 :] = {
+            "ts_sum": block.sum(axis=-1),
+            "ts_mean": mean,
+            "ts_std": std,
+            "ts_zscore": z,
+        }[name]
+    return np.where(_unusable(x, window), np.nan, out)
+
+
+def _moment_operator(name: str, x: Array, window: int) -> Array:
+    r"""``ts_sum``, ``ts_mean``, ``ts_std`` or ``ts_zscore`` from block sums; O(D).
+
+    With :math:`S_1=\sum(x-c)` and :math:`S_2=\sum(x-c)^2` over the window (see
+    ``_window_moments``), the sum is :math:`S_1+wc`, the mean :math:`S_1/w+c`, the sample
+    variance :math:`(S_2-S_1^2/w)/(w-1)` (clipped at 0) and the z-score
+    :math:`(x_t-c-S_1/w)/\sigma`. A window of exactly equal values has standard deviation 0,
+    decided by run length and not by the rounded variance, so its ``ts_zscore`` is ``nan``.
+    """
+    s1, s2, centre = _window_moments(x, window)
+    out: Array
+    if name == "ts_sum":
+        out = s1 + window * centre
+    elif name == "ts_mean":
+        out = s1 / window + centre
+    elif window == 1:
+        out = np.full(x.shape, np.nan)
+    else:
+        variance = np.maximum((s2 - s1 * s1 / window) / (window - 1), 0.0)
+        std = np.where(_constant_window(x, window), 0.0, np.sqrt(variance))
+        if name == "ts_std":
+            out = std
+        else:  # ts_zscore
+            positive = std > 0.0
+            today = np.where(np.isfinite(x), x - centre, 0.0)
+            out = np.where(positive, (today - s1 / window) / np.where(positive, std, 1.0), np.nan)
+    return np.where(_unusable(x, window), np.nan, out)
+
+
+def _rank_operator(x: Array, window: int) -> Array:
+    r"""``ts_rank``: where today's value stands in its window, from 0 to 1.
+
+    With :math:`L` values below today's, :math:`G` above and :math:`w` in the window,
+    :math:`(L + (E - 1)/2)/(w - 1) = (L - G + w - 1)/(2(w - 1))` since :math:`E = w - L - G`
+    (ties get their average rank); 0.5 when :math:`w = 1`. Two comparison passes over each window.
+    """
     days, m = x.shape
     out = np.full((days, m), np.nan)
-    if days < window:
-        return out
-    views = sliding_window_view(x, window, axis=0)  # (D - w + 1, M, w)
-    step = max(1, _CHUNK_CELLS // (m * window))
-    for lo in range(0, views.shape[0], step):
-        block = views[lo : lo + step]
-        value = fn(block)
-        value[np.isnan(block).any(axis=-1)] = np.nan
-        out[window - 1 + lo : window - 1 + lo + block.shape[0]] = value
-    return out
-
-
-def _std(block: Array) -> Array:
-    """Sample standard deviation (ddof=1) of each window; exactly 0 for a constant window."""
-    w = block.shape[-1]
-    if w == 1:
-        return np.full(block.shape[:-1], np.nan)
-    std = block.std(axis=-1, ddof=1)
-    return np.where(block.max(axis=-1) == block.min(axis=-1), 0.0, std)
-
-
-def _zscore_window(block: Array) -> Array:
-    std = _std(block)
-    mean = block.mean(axis=-1)
-    return np.where(std > 0.0, (block[..., -1] - mean) / np.where(std > 0.0, std, 1.0), np.nan)
-
-
-def _rank_window(block: Array) -> Array:
-    """Average-rank percentile of today's value among the window, in 0..1 (0.5 if w = 1)."""
-    w = block.shape[-1]
-    if w == 1:
-        return np.full(block.shape[:-1], 0.5)
-    cur = block[..., -1:]
-    less = (block < cur).sum(axis=-1)
-    equal = (block == cur).sum(axis=-1)
-    percentile: Array = (less + (equal - 1) / 2.0) / (w - 1)
-    return percentile
+    if days >= window:
+        if window == 1:
+            out[:] = 0.5
+        else:
+            step = max(1, _CHUNK_CELLS // window)
+            for j in range(m):  # a column at a time: its windows are contiguous in memory
+                views = sliding_window_view(np.ascontiguousarray(x[:, j]), window)  # (D-w+1, w)
+                for lo in range(0, views.shape[0], step):
+                    block = views[lo : lo + step]
+                    today = block[:, -1:]
+                    balance = np.count_nonzero(block < today, axis=-1) - np.count_nonzero(
+                        block > today, axis=-1
+                    )
+                    out[window - 1 + lo : window - 1 + lo + block.shape[0], j] = (
+                        balance + window - 1
+                    ) / (2.0 * (window - 1))
+    return np.where(_unusable(x, window), np.nan, out)
 
 
 def _delay(x: Array, window: int) -> Array:
@@ -173,15 +279,11 @@ def _delay(x: Array, window: int) -> Array:
 
 
 def _time_operator(name: str, x: Array, window: int) -> Array:
-    rolling: dict[str, Callable[[Array], Array]] = {
-        "ts_mean": lambda b: b.mean(axis=-1),
-        "ts_sum": lambda b: b.sum(axis=-1),
-        "ts_std": _std,
-        "ts_zscore": _zscore_window,
-        "ts_rank": _rank_window,
-    }
-    if name in rolling:
-        return _rolling(x, window, rolling[name])
+    if name == "ts_rank":
+        return _rank_operator(x, window)
+    if name in {"ts_sum", "ts_mean", "ts_std", "ts_zscore"}:
+        direct = window <= _DIRECT_WINDOW
+        return _direct_operator(name, x, window) if direct else _moment_operator(name, x, window)
     delayed = _delay(x, window)
     return delayed if name == "delay" else x - delayed  # delta
 

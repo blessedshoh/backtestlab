@@ -1,11 +1,12 @@
 """Formula evaluation: hand-worked values on the six-day market, edge cases and no lookahead."""
 
 import math
+import time
 from datetime import date, timedelta
 
 import numpy as np
 import pytest
-from hypothesis import given, settings
+from hypothesis import HealthCheck, assume, given, settings
 from hypothesis import strategies as st
 from numpy.typing import NDArray
 
@@ -21,6 +22,7 @@ from backtestlab.formula import (
     Number,
     Ref,
     parse,
+    to_text,
 )
 from backtestlab.formula.evaluate import evaluate
 from backtestlab.market import MarketHistory
@@ -289,10 +291,85 @@ def test_bad_columns_raise_naming_them(
         evaluate(parse("yield"), small_market, columns)
 
 
+def _perturbed(market: MarketHistory, t: int, rng: np.random.Generator) -> MarketHistory:
+    """Return ``market`` with total[t:] and yields[t+1:] replaced by noise.
+
+    total[t] is r(t), known only at t+1, so it goes with the later rows.
+    """
+    yields = market.yields.copy()
+    total = market.total.copy()
+    yields[t + 1 :] = rng.uniform(1.0, 7.0, yields[t + 1 :].shape)
+    total[t:] = rng.normal(0.0, 0.05, total[t:].shape)
+    return MarketHistory(
+        days=market.days,
+        yields=yields,
+        total=total,
+        carry_roll=market.carry_roll,
+        rates=market.rates,
+        dv01=market.dv01,
+        funding=market.funding,
+    )
+
+
+# 330 consecutive days from 2026-01-01: the factors are first fitted on day 273 (1 Oct), so
+# at day 320 there are 48 finite factor days, enough for a 40-day window.
+_LOOKAHEAD_DAYS = 330
+_LOOKAHEAD_T = 320
+_WINDOW_SIZES = (1, 5, 40)
+
+
+def _lookahead_cases() -> list[Node]:
+    """Every field alone, every time operator over every field and window, every cross operator."""
+    cases: list[Node] = [Ref(f.name, 0) for f in FIELDS]
+    for op in OPERATORS:
+        for f in FIELDS:
+            if op.kind == "time":
+                cases.extend(
+                    Call(op.name, (Ref(f.name, 0), Number(float(w), 0, 0)), 0)
+                    for w in _WINDOW_SIZES
+                )
+            elif op.kind == "cross":
+                cases.append(Call(op.name, (Ref(f.name, 0),), 0))
+    return cases
+
+
+def _may_be_flat(node: Node) -> bool:
+    """Say whether a case is nan in every cell by definition, so it cannot show anything."""
+    if not isinstance(node, Call):
+        return False
+    window = node.args[1] if len(node.args) > 1 else None
+    one_day = isinstance(window, Number) and window.value == 1.0
+    constant = isinstance(node.args[0], Ref) and node.args[0].name == "maturity"
+    return (node.name in {"ts_std", "ts_zscore"} and one_day) or (
+        node.name == "ts_zscore" and constant
+    )
+
+
+@pytest.fixture(scope="module")
+def lookahead_markets() -> tuple[MarketHistory, MarketHistory]:
+    market = _random_market(np.random.default_rng(11), _LOOKAHEAD_DAYS, 0.0)
+    return market, _perturbed(market, _LOOKAHEAD_T, np.random.default_rng(12))
+
+
+@pytest.mark.parametrize("node", _lookahead_cases(), ids=to_text)
+def test_no_lookahead_for_every_field_and_operator(
+    node: Node, lookahead_markets: tuple[MarketHistory, MarketHistory]
+) -> None:
+    market, other = lookahead_markets
+    before = evaluate(node, market, _ALL)[: _LOOKAHEAD_T + 1]
+    after = evaluate(node, other, _ALL)[: _LOOKAHEAD_T + 1]
+    np.testing.assert_array_equal(before, after)
+    if not _may_be_flat(node):
+        assert np.isfinite(before).any(), "the case is all nan, so it proves nothing"
+
+
 _BINOPS: tuple[BinOpName, ...] = ("+", "-", "*", "/", "<", ">", "<=", ">=", "==", "!=")
+_REFS = st.sampled_from([f.name for f in FIELDS]).map(lambda n: Ref(n, 0))
 _LEAVES = st.one_of(
+    _REFS,
+    _REFS,
+    _REFS,
     st.floats(min_value=0, max_value=10, allow_nan=False).map(lambda v: Number(v, 0, 0)),
-    st.sampled_from([f.name for f in FIELDS]).map(lambda n: Ref(n, 0)),
 )
 _WINDOWS = st.integers(min_value=1, max_value=40).map(lambda w: Number(float(w), 0, 0))
 
@@ -305,6 +382,8 @@ def _extend(children: st.SearchStrategy[Node]) -> st.SearchStrategy[Node]:
     )
     return st.one_of(
         calls,
+        calls,
+        calls,
         children.map(lambda x: Neg(x, 0)),
         st.tuples(st.sampled_from(_BINOPS), children, children).map(
             lambda t: BinOp(t[0], t[1], t[2], 0)
@@ -316,10 +395,14 @@ _TREES = st.recursive(_LEAVES, _extend, max_leaves=6)
 _DAYS = 300
 
 
-@settings(max_examples=40, deadline=None)
+@settings(
+    max_examples=200,
+    deadline=None,
+    suppress_health_check=[HealthCheck.filter_too_much, HealthCheck.too_slow],
+)
 @given(
     tree=_TREES,
-    t=st.integers(min_value=0, max_value=_DAYS - 2),
+    t=st.integers(min_value=30, max_value=_DAYS - 2),
     seed=st.integers(min_value=0, max_value=10_000),
     missing=st.sampled_from([0.0, 0.03]),
     columns=st.sampled_from([(0, 2, 3, 5, 7), _ALL, (3,), (1, 6)]),
@@ -327,26 +410,68 @@ _DAYS = 300
 def test_no_lookahead_property(
     tree: Node, t: int, seed: int, missing: float, columns: tuple[int, ...]
 ) -> None:
-    """Rows up to t do not change when total[t:] and yields[t+1:] are replaced by noise.
-
-    total[t] is r(t), known only at t+1, so it is perturbed together with the later rows.
-    """
+    """Rows up to t do not change when total[t:] and yields[t+1:] are replaced by noise."""
     rng = np.random.default_rng(seed)
     market = _random_market(rng, _DAYS, missing)
-    yields = market.yields.copy()
-    total = market.total.copy()
-    yields[t + 1 :] = rng.uniform(1.0, 7.0, yields[t + 1 :].shape)
-    total[t:] = rng.normal(0.0, 0.05, total[t:].shape)
-    other = MarketHistory(
-        days=market.days,
-        yields=yields,
-        total=total,
-        carry_roll=market.carry_roll,
-        rates=market.rates,
-        dv01=market.dv01,
-        funding=market.funding,
-    )
     before = evaluate(tree, market, columns)
-    after = evaluate(tree, other, columns)
+    assume(np.isfinite(before[: t + 1]).any())  # an all-nan prefix cannot show a lookahead
+    after = evaluate(tree, _perturbed(market, t, rng), columns)
     assert not np.isinf(before).any()
     np.testing.assert_array_equal(before[: t + 1], after[: t + 1])
+
+
+def _naive(name: str, series: NDArray[np.float64], window: int) -> NDArray[np.float64]:
+    """Compute each windowed operator from its definition, one window at a time."""
+    out = np.full(len(series), np.nan)
+    for t in range(window - 1, len(series)):
+        win = series[t - window + 1 : t + 1]
+        if np.isnan(win).any():
+            continue
+        today = win[-1]
+        std = np.nan if window == 1 else (0.0 if win.max() == win.min() else win.std(ddof=1))
+        if name == "ts_sum":
+            out[t] = win.sum()
+        elif name == "ts_mean":
+            out[t] = win.mean()
+        elif name == "ts_std":
+            out[t] = std
+        elif name == "ts_zscore":
+            out[t] = (today - win.mean()) / std if std > 0.0 else np.nan
+        else:  # ts_rank
+            below, equal = np.sum(win < today), np.sum(win == today)
+            out[t] = 0.5 if window == 1 else (below + (equal - 1) / 2.0) / (window - 1)
+    return out
+
+
+@pytest.mark.parametrize("window", [1, 2, 5, 32, 33, 60, 250])
+@pytest.mark.parametrize("name", ["ts_sum", "ts_mean", "ts_std", "ts_zscore", "ts_rank"])
+def test_windowed_operators_match_the_definitions(name: str, window: int) -> None:
+    """Direct (window <= 32) and block-sum (longer) operators agree with the definitions.
+
+    The relative tolerance is 1e-7. The block sums are centred within about two windows of
+    the data, so their absolute error is about ``eps * drift^2`` (1e-16 times a variance-sized
+    quantity), a relative error of 1e-12 or better on the standard deviation of a window
+    whose spread is the size of its drift; 1e-7 leaves five orders of margin.
+    """
+    market = _random_market(np.random.default_rng(5), 400, 0.01)
+    market.yields[150:170] = 4.25  # a constant stretch: std 0, ts_zscore nan, ranks tie
+    market.yields[300:310, 2] = np.round(market.yields[300:310, 2], 1)  # some ties
+    out = evaluate(Call(name, (Ref("yield", 0), Number(float(window), 0, 0)), 0), market, _ALL)
+    for j in range(8):
+        expected = _naive(name, market.yields[:, j], window)
+        np.testing.assert_allclose(out[:, j], expected, rtol=1e-7, atol=1e-9, err_msg=f"col {j}")
+    if not (window == 1 and name in {"ts_std", "ts_zscore"}):  # nan by definition
+        assert np.isfinite(out).any()
+
+
+def test_long_windows_on_full_history_are_fast() -> None:
+    """Nine thousand days with 2520-day windows: O(D) operators, not O(D * window).
+
+    The windowed version took over ten seconds for this chain; the bound is wide on purpose.
+    """
+    market = _random_market(np.random.default_rng(3), 9000, 0.0)
+    tree = parse("ts_zscore(ts_mean(ts_std(yield, 2520), 2520), 2520) + ts_sum(yield, 2520)")
+    start = time.perf_counter()
+    out = evaluate(tree, market, _ALL)
+    assert time.perf_counter() - start < 3.0
+    assert np.isfinite(out[-1]).all()
