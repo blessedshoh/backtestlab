@@ -37,6 +37,8 @@ _BROADCAST = {"y3m": 0, "y2": 3, "y5": 5, "y10": 7}
 _FACTORS = {"level": 0, "slope": 1, "curvature": 2}
 _CHUNK_CELLS = 100_000
 _MIN_POINTS = 2
+_VARIANCE_FLOOR = 1e-4  # tau: a block-sum variance below tau * S2 is recomputed exactly
+_MEAN_CANCELLATION = 1e4  # a block-sum mean this much smaller than |S1 / w| is recomputed
 _DIRECT_WINDOW = 32  # up to here the windows are computed directly (exactly, and cheaply)
 _TIME_OPERATORS = frozenset(
     {"delay", "delta", "ts_mean", "ts_std", "ts_zscore", "ts_rank", "ts_sum"}
@@ -132,8 +134,25 @@ def _unusable(x: Array, window: int) -> NDArray[np.bool_]:
     return bad
 
 
-def _window_moments(x: Array, window: int) -> tuple[Array, Array, Array]:
-    r"""Return ``(s1, s2, centre)``: trailing-window sums of :math:`x-c` and :math:`(x-c)^2`.
+@dataclass(frozen=True, slots=True, eq=False)
+class _Moments:
+    """Window sums about each row's centre, with the size of the terms that made them.
+
+    ``s1`` and ``s2`` are the sums of :math:`x-c` and :math:`(x-c)^2`; ``scale1`` is the sum of
+    the absolute values of the terms of ``s1`` and ``scale2`` bounds those of
+    :math:`S_2 - S_1^2/w`. A rounding error in ``s1`` is at most about ``gamma * scale1`` and
+    in the variance numerator about ``2 * gamma * scale2``, with ``gamma = 2 w eps``.
+    """
+
+    s1: Array
+    s2: Array
+    centre: Array
+    scale1: Array
+    scale2: Array
+
+
+def _window_moments(x: Array, window: int) -> _Moments:
+    r"""Return the trailing-window sums of :math:`x-c` and :math:`(x-c)^2` and their scales.
 
     O(D) and accurate. The rows are cut into blocks of ``window`` rows. Each block has its own
     centre :math:`c`, the last finite value before the block (known before any of its rows),
@@ -157,23 +176,37 @@ def _window_moments(x: Array, window: int) -> tuple[Array, Array, Array]:
     padded[:days] = np.where(finite, x - centre_rows, 0.0)
     v = padded.reshape(blocks, window, m)
     prefix1, prefix2 = np.cumsum(v, axis=1), np.cumsum(v * v, axis=1)
+    prefix_abs = np.cumsum(np.abs(v), axis=1)
     zero = np.zeros((blocks, 1, m))
     suffix1 = np.concatenate([np.flip(np.cumsum(np.flip(v, 1), axis=1), 1), zero], axis=1)
     suffix2 = np.concatenate([np.flip(np.cumsum(np.flip(v * v, 1), axis=1), 1), zero], axis=1)
+    suffix_abs = np.concatenate([np.flip(np.cumsum(np.flip(np.abs(v), 1), axis=1), 1), zero], 1)
     # rows i of block b: the earlier block contributes its positions i+1..window-1
     tail1 = np.zeros_like(prefix1)
     tail2 = np.zeros_like(prefix2)
     tail1[1:] = suffix1[:-1, 1:]
+    tail_abs = np.zeros_like(prefix1)
+    tail_abs[1:] = suffix_abs[:-1, 1:]
     tail2[1:] = suffix2[:-1, 1:]
     shift = np.zeros((blocks, 1, m))
     shift[1:, 0] = centre[:-1] - centre[1:]
     count: Array = (window - 1 - np.arange(window, dtype=np.float64))[None, :, None]
     s1: Array = prefix1 + tail1 + count * shift
     s2: Array = prefix2 + tail2 + 2.0 * shift * tail1 + count * shift * shift
-    return (
-        s1.reshape(-1, m)[:days],
-        s2.reshape(-1, m)[:days],
-        centre_rows,
+    scale1: Array = prefix_abs + tail_abs + count * np.abs(shift)
+    scale2: Array = (
+        prefix2
+        + tail2
+        + 2.0 * np.abs(shift) * tail_abs
+        + count * shift * shift
+        + scale1**2 / window
+    )
+    return _Moments(
+        s1=s1.reshape(-1, m)[:days],
+        s2=s2.reshape(-1, m)[:days],
+        centre=centre_rows,
+        scale1=scale1.reshape(-1, m)[:days],
+        scale2=scale2.reshape(-1, m)[:days],
     )
 
 
@@ -190,57 +223,107 @@ def _constant_window(x: Array, window: int) -> NDArray[np.bool_]:
     return (index - start + 1) >= window
 
 
+def _from_windows(name: str, block: Array) -> Array:
+    """``ts_sum``, ``ts_mean``, ``ts_std`` or ``ts_zscore`` of each window on the last axis.
+
+    This is the definition, computed window by window. A window of exactly equal values gives
+    the value itself as its mean, ``w`` times it as its sum and 0 as its standard deviation
+    (so ``ts_zscore`` is ``nan``), whatever the rounding of a summation would say; equal
+    windows therefore give equal, exactly constant outputs that later operators can recognise.
+    """
+    window = block.shape[-1]
+    today = block[..., -1]
+    constant = block.max(axis=-1) == block.min(axis=-1)
+    if name == "ts_sum":
+        return np.where(constant, window * today, block.sum(axis=-1))
+    mean = np.where(constant, today, block.mean(axis=-1))
+    if name == "ts_mean":
+        return np.asarray(mean, dtype=np.float64)
+    if window == 1:
+        return np.full(today.shape, np.nan)
+    std = np.where(constant, 0.0, block.std(axis=-1, ddof=1))
+    if name == "ts_std":
+        return np.asarray(std, dtype=np.float64)
+    positive = std > 0.0
+    return np.where(positive, (today - mean) / np.where(positive, std, 1.0), np.nan)
+
+
 def _direct_operator(name: str, x: Array, window: int) -> Array:
-    """``ts_sum``, ``ts_mean``, ``ts_std`` or ``ts_zscore`` straight from each short window."""
+    """Evaluate the four moment operators straight from each window (short windows)."""
     out = np.full(x.shape, np.nan)
-    if window == 1 and name in {"ts_std", "ts_zscore"}:
-        return out
     if x.shape[0] >= window:
-        block = sliding_window_view(x, window, axis=0)  # (D - w + 1, M, w)
-        mean = block.mean(axis=-1)
-        std = (
-            np.where(block.max(axis=-1) == block.min(axis=-1), 0.0, block.std(axis=-1, ddof=1))
-            if window > 1
-            else np.zeros(mean.shape)
-        )
-        positive = std > 0.0
-        z = np.where(positive, (block[..., -1] - mean) / np.where(positive, std, 1.0), np.nan)
-        out[window - 1 :] = {
-            "ts_sum": block.sum(axis=-1),
-            "ts_mean": mean,
-            "ts_std": std,
-            "ts_zscore": z,
-        }[name]
+        out[window - 1 :] = _from_windows(name, sliding_window_view(x, window, axis=0))
     return np.where(_unusable(x, window), np.nan, out)
 
 
+def _recompute(name: str, x: Array, window: int, cells: NDArray[np.bool_]) -> Array:
+    """Return the exact operator values at ``cells`` (``nan`` elsewhere), window by window."""
+    out = np.full(x.shape, np.nan)
+    step = max(1, _CHUNK_CELLS // window)
+    for j in range(x.shape[1]):
+        rows = np.flatnonzero(cells[:, j])
+        if rows.size:
+            views = sliding_window_view(np.ascontiguousarray(x[:, j]), window)  # (D-w+1, w)
+            for lo in range(0, rows.size, step):
+                chosen = rows[lo : lo + step]
+                out[chosen, j] = _from_windows(name, views[chosen - window + 1])
+    return out
+
+
 def _moment_operator(name: str, x: Array, window: int) -> Array:
-    r"""``ts_sum``, ``ts_mean``, ``ts_std`` or ``ts_zscore`` from block sums; O(D).
+    r"""Evaluate ``ts_sum``, ``ts_mean``, ``ts_std`` or ``ts_zscore`` from block sums.
+
+    O(D) for a well-conditioned cell, exact window by window for a suspect one.
 
     With :math:`S_1=\sum(x-c)` and :math:`S_2=\sum(x-c)^2` over the window (see
     ``_window_moments``), the sum is :math:`S_1+wc`, the mean :math:`S_1/w+c`, the sample
     variance :math:`(S_2-S_1^2/w)/(w-1)` (clipped at 0) and the z-score
-    :math:`(x_t-c-S_1/w)/\sigma`. A window of exactly equal values has standard deviation 0,
-    decided by run length and not by the rounded variance, so its ``ts_zscore`` is ``nan``.
+    :math:`(x_t-c-S_1/w)/\sigma`. Windows of exactly equal values (decided by run length) are
+    exact: the mean is the value, the sum ``w`` times it, the standard deviation 0.
+
+    Conditioning. Let :math:`E_1` be the sum of the absolute values of the terms that make
+    :math:`S_1` (prefix, suffix and the re-centring :math:`nd`) and :math:`E_2` that of the
+    terms of :math:`N = S_2 - S_1^2/w` (including :math:`E_1^2/w`). The rounding error of the
+    cumulative sums is at most :math:`\gamma E` with :math:`\gamma = 2 w \epsilon` (about
+    :math:`10^{-12}` at :math:`w = 2520`), so :math:`N` is wrong by at most :math:`2\gamma E_2`.
+    :math:`E_1, E_2` are sums of magnitudes, accurate to a relative :math:`\gamma` however
+    much the signed sums cancel, so they can be trusted where :math:`S_1` and :math:`N` cannot.
+    A cell with measured :math:`N \ge \tau E_2` (:math:`\tau = 10^{-4}`) has a true
+    :math:`N` within :math:`2\gamma/\tau \le 10^{-8}` of it, relatively; a cell below that, or
+    with a negative :math:`N`, is suspect. For the mean and sum the absolute error is at most
+    :math:`\gamma E_1/w`, so a cell with :math:`E_1/w > 10^4 |\mathrm{mean}|` is suspect
+    (a measured mean off by that error still exceeds the limit, so no such cell passes).
+    The z-score numerator has absolute error at most :math:`\gamma E_1`, over a standard
+    deviation of at least :math:`\sqrt{\tau E_2/(w-1)}`. Suspect cells are recomputed
+    exactly, so a spike or a stale centre after a ``nan`` gap costs time, not accuracy.
     """
-    s1, s2, centre = _window_moments(x, window)
+    moments = _window_moments(x, window)
+    s1, s2, centre = moments.s1, moments.s2, moments.centre
+    constant = _constant_window(x, window)
+    usable = ~_unusable(x, window)
     out: Array
-    if name == "ts_sum":
-        out = s1 + window * centre
-    elif name == "ts_mean":
-        out = s1 / window + centre
-    elif window == 1:
-        out = np.full(x.shape, np.nan)
+    suspect: NDArray[np.bool_]
+    if name in {"ts_sum", "ts_mean"}:
+        mean = s1 / window + centre
+        suspect = moments.scale1 / window > _MEAN_CANCELLATION * np.abs(mean)
+        out = np.where(constant, x, mean)
+        if name == "ts_sum":
+            out = np.where(constant, window * x, s1 + window * centre)
     else:
-        variance = np.maximum((s2 - s1 * s1 / window) / (window - 1), 0.0)
-        std = np.where(_constant_window(x, window), 0.0, np.sqrt(variance))
+        numerator = s2 - s1 * s1 / window
+        suspect = numerator < _VARIANCE_FLOOR * moments.scale2
+        std = np.where(constant, 0.0, np.sqrt(np.maximum(numerator / (window - 1), 0.0)))
         if name == "ts_std":
             out = std
         else:  # ts_zscore
             positive = std > 0.0
             today = np.where(np.isfinite(x), x - centre, 0.0)
             out = np.where(positive, (today - s1 / window) / np.where(positive, std, 1.0), np.nan)
-    return np.where(_unusable(x, window), np.nan, out)
+    suspect &= usable & ~constant
+    out = np.where(usable, out, np.nan)
+    if suspect.any():
+        out = np.where(suspect, _recompute(name, x, window, suspect), out)
+    return out
 
 
 def _rank_operator(x: Array, window: int) -> Array:

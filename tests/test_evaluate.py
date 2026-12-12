@@ -475,3 +475,64 @@ def test_long_windows_on_full_history_are_fast() -> None:
     out = evaluate(tree, market, _ALL)
     assert time.perf_counter() - start < 3.0
     assert np.isfinite(out[-1]).all()
+
+
+def _step_market(levels: list[float], lengths: list[int]) -> MarketHistory:
+    """Return a market whose every yield column follows one piecewise-constant series."""
+    market = _random_market(np.random.default_rng(2), sum(lengths), 0.0)
+    market.yields[:] = np.repeat(levels, lengths)[:, None]
+    return market
+
+
+@pytest.mark.parametrize("window", [40, 60])
+def test_constant_windows_are_exact_on_the_block_path(window: int) -> None:
+    """A window of equal values gives its value as the mean, w times it as the sum, std 0.
+
+    The step series 0.2, 0.7, 0.3 puts block centres on other levels than the final stretch.
+    """
+    market = _step_market([0.2, 0.7, 0.3], [100, 100, 130])
+    last = np.arange(330) >= 200 + window - 1  # windows lying wholly in the 0.3 stretch
+    for name, expected in (
+        ("ts_mean", 0.3),
+        ("ts_sum", window * 0.3),
+        ("ts_std", 0.0),
+    ):
+        out = _run(f"{name}(yield, {window})", market)
+        assert (out[last] == expected).all(), name
+    assert np.isnan(_run(f"ts_zscore(yield, {window})", market)[last]).all()
+
+
+def test_zscore_of_a_mean_of_a_step_series_is_nan_exactly_where_it_must_be() -> None:
+    """ts_zscore(ts_mean(x, 60), 20) is nan iff x was constant over the last 60 + 19 days."""
+    lengths = [100, 100, 130]
+    market = _step_market([0.2, 0.7, 0.3], lengths)
+    series = np.repeat([0.2, 0.7, 0.3], lengths)
+    out = _run("ts_zscore(ts_mean(yield, 60), 20)", market)
+    span = 60 + 20 - 1
+    for t in range(len(series)):
+        flat = (
+            t < span - 1 or series[t - span + 1 : t + 1].max() == series[t - span + 1 : t + 1].min()
+        )
+        assert np.isnan(out[t]).all() == flat, t
+        assert np.isnan(out[t]).any() == flat, t
+
+
+@pytest.mark.parametrize("name", ["ts_mean", "ts_sum", "ts_std", "ts_zscore"])
+@pytest.mark.parametrize("window", [40, 60])
+def test_spikes_on_centres_and_across_nan_gaps_do_not_cost_accuracy(name: str, window: int) -> None:
+    """Windows next to a 1e6 spike, with a spike on a block's centre row, match the definition.
+
+    Daily noise is 1e-3, so a block-sum variance (error about eps * 1e12) would be pure noise;
+    the suspect cells are recomputed exactly and agree to a relative 1e-6.
+    """
+    rng = np.random.default_rng(9)
+    market = _random_market(rng, 400, 0.0)
+    column = 1e-3 * rng.normal(size=400)
+    column[window - 1] = 1e6  # the centre row of block 1
+    column[199] = 1e6  # the stale centre across the gap below
+    column[200:260] = np.nan
+    market.yields[:, 0] = column
+    out = _run(f"{name}(yield, {window})", market)[:, 0]
+    expected = _naive(name, column, window)
+    np.testing.assert_allclose(out, expected, rtol=1e-6, atol=1e-12)
+    assert np.isfinite(out[260 + window :]).all()
