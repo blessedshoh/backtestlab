@@ -59,7 +59,12 @@ def main(argv: list[str] | None = None) -> None:
     existing = load_history(args.out) if args.out.exists() else None
     start = args.first
     if existing is not None:
-        start = max(start, existing.days[-1].year)
+        if args.first > existing.days[-1].year:
+            parser.error(
+                f"--from {args.first} is later than the last year of {args.out} "
+                f"({existing.days[-1]}); extending from there would skip the years in between"
+            )
+        start = existing.days[-1].year
         print(f"extending {args.out}: it ends on {existing.days[-1]}")
 
     days: list[TreasuryDay] = []

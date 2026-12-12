@@ -135,3 +135,34 @@ def test_flat_unchanged_curve_has_no_rate_return() -> None:
     history = build_history(flat)
     assert (history.rates[:-1] == 0.0).all()
     np.testing.assert_array_equal(history.total[:-1], history.carry_roll[:-1])
+
+
+def _holiday(day: date) -> TreasuryDay:
+    """Return a row the Treasury lists with no yield at all (for example Columbus Day)."""
+    return TreasuryDay(day=day, yields={})
+
+
+def test_day_without_universe_yields_is_dropped(
+    small_days: Sequence[TreasuryDay], assert_same: SameHistory
+) -> None:
+    empty = _holiday(date(2026, 12, 9))  # a date between days 1 and 2
+    only_extra = TreasuryDay(day=date(2026, 12, 9), yields={TENORS["20 Yr"]: 0.047})
+    with_gap = (small_days[0], small_days[1], empty, *small_days[2:])
+    without = (small_days[0], small_days[1], *small_days[2:])
+    assert_same(build_history(with_gap), build_history(without))
+    assert_same(
+        build_history((small_days[0], small_days[1], only_extra, *small_days[2:])),
+        build_history(without),
+    )
+
+
+def test_extend_drops_empty_days(
+    small_days: Sequence[TreasuryDay], small_market: MarketHistory, assert_same: SameHistory
+) -> None:
+    newer = (*small_days[3:5], _holiday(date(2026, 12, 12)), small_days[5])
+    extended = extend_history(build_history(small_days[:3]), newer)
+    assert_same(extended, small_market)
+    assert_same(extend_history(small_market, (_holiday(date(2026, 12, 15)),)), small_market)
+    # a run that is only empty days has nothing to build
+    with pytest.raises(ValueError, match="no days"):
+        build_history((_holiday(date(2026, 12, 7)),))

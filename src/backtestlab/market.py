@@ -22,12 +22,13 @@ from dataclasses import dataclass
 from datetime import date
 
 import numpy as np
+from bondlab.curves.discount_curve import DiscountCurve
 from bondlab.curves.interpolation import MonotoneConvex
 from bondlab.data.treasury import TreasuryDay, treasury_curve
 from bondlab.instruments.base import Bond
 from bondlab.instruments.fixed_rate_bond import FixedRateBond
 from bondlab.instruments.zero_coupon import treasury_bill
-from bondlab.pricing.curve_pricing import dirty_price_from_curve
+from bondlab.pricing.curve_pricing import dirty_price_from_curve, remaining_leg
 from bondlab.risk.bump import bond_curve_pricer, curve_dv01
 from numpy.typing import NDArray
 
@@ -55,6 +56,24 @@ class DayReturns:
     dv01: tuple[float, ...]
 
 
+def _curve_is_sound(bond: Bond, curve: DiscountCurve, as_of: date) -> bool:
+    """Say whether ``curve`` gives finite, positive, non-increasing factors at the bond's flows.
+
+    bondlab's ``MonotoneConvex`` has a defect on an interval whose end forwards are
+    equal up to rounding (two equal neighbouring par yields): a node-forward difference
+    of about -1e-17 instead of 0 selects Hagan-West region 4, where
+    ``eta = g1 / (g1 + g0)`` rounds to exactly 1 and ``(1 - eta)**2`` is 0, giving
+    ``0 / 0`` at the end of the interval. The curve then returns discount factors above
+    1 (or nan) there. With non-negative forwards the discount factors cannot increase,
+    so a rise, a non-positive value or a non-finite one marks the curve as unusable.
+    """
+    dates = [flow.payment_date for flow in remaining_leg(bond, as_of).flows]
+    factors = curve.discount_factors(dates)
+    return bool(
+        np.isfinite(factors).all() and (factors > 0.0).all() and (np.diff(factors) <= 0.0).all()
+    )
+
+
 def day_returns(today: TreasuryDay, tomorrow: TreasuryDay) -> DayReturns:
     r"""Return the return of each universe tenor from the close of ``today`` to ``tomorrow``.
 
@@ -73,6 +92,11 @@ def day_returns(today: TreasuryDay, tomorrow: TreasuryDay) -> DayReturns:
     simple ACT/365 rate (as bondlab reads a bill). The roll is the unchanged curve one
     day older, so it includes accrual and roll-down.
 
+    A curve whose discount factors at the bond's flows are not finite, positive and
+    non-increasing is unusable (``_curve_is_sound``: a bondlab ``MonotoneConvex`` defect);
+    the cells that need it are ``nan``: all of ``total`` and ``rates`` for the day's
+    curve, ``carry_roll`` and ``rates`` for the re-dated one.
+
     Raises
     ------
     ValueError
@@ -88,10 +112,12 @@ def day_returns(today: TreasuryDay, tomorrow: TreasuryDay) -> DayReturns:
     if tomorrow.day <= today.day:
         msg = f"tomorrow ({tomorrow.day}) must be after today ({today.day})"
         raise ValueError(msg)
-    curve_0 = treasury_curve(today, _SCHEME).curve
-    curve_1 = treasury_curve(tomorrow, _SCHEME).curve
     same = TreasuryDay(day=tomorrow.day, yields=today.yields)
-    curve_same = treasury_curve(same, _SCHEME).curve
+    # Scoped, not global: see ``_curve_is_sound`` for the bondlab 0/0 this guards against.
+    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
+        curve_0 = treasury_curve(today, _SCHEME).curve
+        curve_1 = treasury_curve(tomorrow, _SCHEME).curve
+        curve_same = treasury_curve(same, _SCHEME).curve
 
     total: list[float] = []
     carry: list[float] = []
@@ -111,13 +137,22 @@ def day_returns(today: TreasuryDay, tomorrow: TreasuryDay) -> DayReturns:
                 issue_date=issue, maturity_date=maturity, coupon_rate=today.yields[tenor]
             )
         )
-        p0 = dirty_price_from_curve(bond, curve_0, issue)
-        p1 = dirty_price_from_curve(bond, curve_1, tomorrow.day)
-        p_roll = dirty_price_from_curve(bond, curve_same, tomorrow.day)
-        total.append(p1 / p0 - 1.0)
-        carry.append(p_roll / p0 - 1.0)
-        rates.append((p1 / p0 - 1.0) - (p_roll / p0 - 1.0))
-        dv01.append(curve_dv01(bond_curve_pricer(bond, issue), curve_0) / p0)
+        # The warning is silenced for these pricing calls only: the curves are checked
+        # right after (``_curve_is_sound``) and the affected cells become nan.
+        with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
+            p0 = dirty_price_from_curve(bond, curve_0, issue)
+            p1 = dirty_price_from_curve(bond, curve_1, tomorrow.day)
+            p_roll = dirty_price_from_curve(bond, curve_same, tomorrow.day)
+            sound_0 = _curve_is_sound(bond, curve_0, issue)
+            sound_1 = _curve_is_sound(bond, curve_1, tomorrow.day)
+            sound_same = _curve_is_sound(bond, curve_same, tomorrow.day)
+            bp = curve_dv01(bond_curve_pricer(bond, issue), curve_0) / p0 if sound_0 else math.nan
+        has_total = sound_0 and sound_1
+        has_carry = sound_0 and sound_same
+        total.append(p1 / p0 - 1.0 if has_total else math.nan)
+        carry.append(p_roll / p0 - 1.0 if has_carry else math.nan)
+        rates.append((p1 / p0 - 1.0) - (p_roll / p0 - 1.0) if has_total and has_carry else math.nan)
+        dv01.append(bp if math.isfinite(bp) and bp > 0.0 else math.nan)
 
     short = today.yields.get(_FUNDING_TENOR)
     funding = math.nan if short is None else short * (tomorrow.day - today.day).days / _DAYS_IN_YEAR
@@ -210,6 +245,15 @@ def _returns(days: Sequence[TreasuryDay]) -> tuple[Matrix, Matrix, Matrix, Matri
     return out[0], out[1], out[2], out[3], funding
 
 
+def _trading_days(days: Sequence[TreasuryDay]) -> list[TreasuryDay]:
+    """Keep the days with at least one universe yield.
+
+    The Treasury's files list some holidays (for example Columbus Day) with no yields at
+    all; those are not trading days and have no curve.
+    """
+    return [d for d in days if any(t in d.yields for t in UNIVERSE)]
+
+
 def _require_increasing(days: Sequence[TreasuryDay]) -> None:
     for before, after in itertools.pairwise(days):
         if after.day <= before.day:
@@ -220,14 +264,17 @@ def _require_increasing(days: Sequence[TreasuryDay]) -> None:
 def build_history(days: Sequence[TreasuryDay]) -> MarketHistory:
     r"""Build the returns matrix of a run of Treasury days, oldest first.
 
-    Every day is first restricted to the universe's eight tenors, so the pillar set of the
-    curve never changes between days. Then, with :math:`r(d)` = ``day_returns(days[d],
-    days[d+1])``, row *d* of each matrix is :math:`r(d)` and the last row is ``nan``.
+    Days with none of the eight universe yields (holidays the Treasury lists with blank
+    rows) are dropped first. Every other day is restricted to the universe's eight
+    tenors, so the pillar set of the curve never changes between days. Then, with
+    :math:`r(d)` = ``day_returns(days[d], days[d+1])``, row *d* of each matrix is
+    :math:`r(d)` and the last row is ``nan``.
 
     Raises
     ------
     ValueError
-        If ``days`` is empty or is not strictly increasing; the message names the dates.
+        If no day has a universe yield, or the days are not strictly increasing; the
+        message names the dates.
 
     References
     ----------
@@ -235,8 +282,9 @@ def build_history(days: Sequence[TreasuryDay]) -> MarketHistory:
        on return analysis (holding-period return from consecutive curves).
     .. [2] U.S. Department of the Treasury, *Treasury Yield Curve Methodology*.
     """
+    days = _trading_days(days)
     if not days:
-        msg = "build_history needs at least one day; got no days"
+        msg = "build_history needs at least one day with a universe yield; got no days"
         raise ValueError(msg)
     _require_increasing(days)
     yields = np.vstack([_yield_row(d) for d in days])
@@ -256,9 +304,10 @@ def build_history(days: Sequence[TreasuryDay]) -> MarketHistory:
 def extend_history(history: MarketHistory, newer: Sequence[TreasuryDay]) -> MarketHistory:
     """Append newer days to a history; the result equals ``build_history`` of all the days.
 
-    The old last row was ``nan`` (tomorrow was unknown); it is recomputed from the stored
-    last-day yields and the first newer day, and the new rows follow. The stored yields
-    are the percent values ``build_history`` priced from, so nothing drifts.
+    Days without a universe yield are dropped, as in ``build_history``. The old last row
+    was ``nan`` (tomorrow was unknown); it is recomputed from the stored last-day yields
+    and the first newer day, and the new rows follow. The stored yields are the percent
+    values ``build_history`` priced from, so nothing drifts.
 
     Raises
     ------
@@ -270,6 +319,7 @@ def extend_history(history: MarketHistory, newer: Sequence[TreasuryDay]) -> Mark
     ----------
     .. [1] U.S. Department of the Treasury, *Treasury Yield Curve Methodology*.
     """
+    newer = _trading_days(newer)
     if not newer:
         return history
     last = history.days[-1]

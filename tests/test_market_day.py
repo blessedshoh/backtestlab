@@ -135,3 +135,31 @@ def test_bill_dv01_is_positive() -> None:
     for tenor, dv01 in zip(UNIVERSE, result.dv01, strict=True):
         if tenor.is_bill:
             assert dv01 > 0.0, tenor.label
+
+
+def test_unsound_rolled_curve_gives_nan_not_garbage() -> None:
+    """1990-03-01 -> 03-02 (Treasury data) makes bondlab's MonotoneConvex misbehave.
+
+    The 3 Yr and 5 Yr par yields are both 8.53 %, so the node forward minus the discrete
+    forward on the last interval is -1.4e-17 instead of exactly 0. bondlab then picks
+    Hagan-West region 4 with ``eta = g1 / (g1 + g0)`` rounding to exactly 1, and divides
+    by ``(1 - eta)**2 = 0`` (``RuntimeWarning: invalid value`` in ``interpolation.py``).
+    The re-dated curve then prices the 7 Yr and 10 Yr notes at about 10 times par, so
+    their carry would be +378 % and +861 %, with an equal and opposite rates return.
+    Those cells must be ``nan``; ``total`` (curves of the two real days) stays valid.
+    """
+    day_1 = _day(date(1990, 3, 1), (0.0808, 0.0819, 0.0821, 0.0853, 0.0853, 0.0853, 0.0862, 0.0859))
+    day_2 = _day(date(1990, 3, 2), (0.0802, 0.0817, 0.0822, 0.0848, 0.0850, 0.0850, 0.0857, 0.0854))
+    result = day_returns(day_1, day_2)  # a RuntimeWarning would fail the test
+    bad = {UNIVERSE.index(t) for t in UNIVERSE if t.label in ("7 Yr", "10 Yr")}
+    for i in range(len(UNIVERSE)):
+        assert math.isfinite(result.total[i]), i
+        assert abs(result.total[i]) < 0.02, i
+        assert math.isfinite(result.dv01[i]), i
+        assert result.dv01[i] > 0.0, i
+        if i in bad:
+            assert math.isnan(result.carry_roll[i]), i
+            assert math.isnan(result.rates[i]), i
+        else:
+            assert abs(result.carry_roll[i]) < 0.001, i
+            assert math.isfinite(result.rates[i]), i
