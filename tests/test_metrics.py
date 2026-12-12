@@ -123,3 +123,16 @@ def test_empty_window_is_nan_not_an_error() -> None:
     assert math.isnan(m.sharpe)
     assert m.pnl_by_year == ()
     assert m.max_drawdown == 0.0
+
+
+def test_drawdown_days_start_at_the_last_day_of_a_plateau() -> None:
+    # cumulative 0, 1, 1, 1, -1: the high 1 is last held at index 3, the trough is index 4.
+    m = metrics(_result([1.0, 0.0, 0.0, -2.0, math.nan]), None, None)
+    assert m.max_drawdown == pytest.approx(2.0)
+    assert m.max_drawdown_days == 1
+
+
+def test_drawdown_after_a_flat_warm_up_lasts_one_day() -> None:
+    m = metrics(_result([0.0, 0.0, 0.0, 0.0, -1.0, math.nan]), None, None)
+    assert m.max_drawdown == pytest.approx(1.0)
+    assert m.max_drawdown_days == 1

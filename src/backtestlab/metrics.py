@@ -62,14 +62,18 @@ class SplitMetrics:
 
 
 def _drawdown(pnl: Array) -> tuple[float, int]:
-    """Largest peak-to-trough fall of the cumulative P/L (with a leading 0) and its days."""
+    """Largest peak-to-trough fall of the cumulative P/L (with a leading 0) and its days.
+
+    The peak is the last day at the high before the trough, so a flat plateau (a book that
+    was flat, P/L exactly 0) does not count toward the duration.
+    """
     cumulative = np.concatenate(([0.0], np.cumsum(pnl)))
     peak = np.maximum.accumulate(cumulative)
     fall = peak - cumulative
     trough = int(np.argmax(fall))
     if fall[trough] <= 0.0:
         return 0.0, 0
-    peak_at = int(np.argmax(cumulative[: trough + 1] == peak[trough]))
+    peak_at = trough - int(np.argmax(cumulative[trough::-1] == peak[trough]))
     return float(fall[trough]), trough - peak_at
 
 
