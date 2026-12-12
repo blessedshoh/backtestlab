@@ -1,14 +1,40 @@
-"""Shared synthetic markets: a few Treasury days, built by hand, no files."""
+"""Shared synthetic markets (a few Treasury days, built by hand, no files) and ``impl``."""
 
 from collections.abc import Callable
 from datetime import date
+from types import ModuleType
 
 import numpy as np
 import pytest
 from bondlab.data.treasury import TreasuryDay
 
+from backtestlab import backtest, market
+from backtestlab.formula import parser
 from backtestlab.market import MarketHistory, build_history
 from backtestlab.universe import UNIVERSE
+
+# The module each shared test file checks. `exercises/conftest.py` maps the same tests to
+# the learner's files instead (quant-core's pattern).
+ENGINE: dict[str, ModuleType] = {
+    "test_market_day": market,
+    "test_parser_core": parser,
+    "test_backtest": backtest,
+}
+
+
+@pytest.fixture
+def impl(request: pytest.FixtureRequest) -> ModuleType:
+    """Return the module under test: here the engine's own.
+
+    ``exercises/conftest.py`` replaces this fixture with your version, so the same tests
+    check your work.
+    """
+    name = request.module.__name__.rpartition(".")[2]
+    if name not in ENGINE:
+        msg = f"{name} asks for `impl`, but only {sorted(ENGINE)} have one"
+        raise LookupError(msg)
+    return ENGINE[name]
+
 
 SMALL_DATES = (
     date(2026, 12, 7),

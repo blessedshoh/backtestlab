@@ -1,4 +1,8 @@
-"""The backtest loop: timing, parts, costs, validation, and the bundled-history run."""
+"""The backtest loop: timing, parts, costs, validation, and the bundled-history run.
+
+The tests that call ``run`` take ``impl``, the module whose ``run`` is checked: the engine's
+``backtestlab.backtest`` here, your ``exercises/backtest.py`` in ``exercises/test_backtest.py``.
+"""
 
 import dataclasses
 import math
@@ -8,7 +12,7 @@ from typing import Literal, Protocol, cast
 import numpy as np
 import pytest
 
-from backtestlab.backtest import BacktestSettings, run
+from backtestlab.backtest import BacktestResult, BacktestSettings
 from backtestlab.hedge import HedgeMode
 from backtestlab.market import MarketHistory
 from backtestlab.metrics import metrics
@@ -30,6 +34,12 @@ def _settings(
     return BacktestSettings(
         formula=formula, tenors=tenors, hedge=hedge, cost_bp=cost_bp, delay=delay, split=SPLIT
     )
+
+
+class BacktestImpl(Protocol):
+    """What these tests need from ``impl``."""
+
+    def run(self, market: MarketHistory, settings: BacktestSettings) -> BacktestResult: ...
 
 
 class _Build(Protocol):
@@ -58,8 +68,10 @@ def _earned(market: MarketHistory, row: int, col: int, book: float) -> float:
     )
 
 
-def test_delay_one_earns_the_day_after_next(small_market: MarketHistory) -> None:
-    result = run(small_market, _settings(DAY_TWO, delay=1))
+def test_delay_one_earns_the_day_after_next(
+    impl: BacktestImpl, small_market: MarketHistory
+) -> None:
+    result = impl.run(small_market, _settings(DAY_TWO, delay=1))
     expected = np.zeros(6)
     expected[3] = _earned(small_market, 3, 7, 10_000.0)
     np.testing.assert_allclose(result.pnl[:5], expected[:5], atol=1e-9)
@@ -67,41 +79,43 @@ def test_delay_one_earns_the_day_after_next(small_market: MarketHistory) -> None
     assert expected[3] != 0.0
 
 
-def test_delay_zero_earns_the_next_day(small_market: MarketHistory) -> None:
-    result = run(small_market, _settings(DAY_TWO, delay=0))
+def test_delay_zero_earns_the_next_day(impl: BacktestImpl, small_market: MarketHistory) -> None:
+    result = impl.run(small_market, _settings(DAY_TWO, delay=0))
     expected = np.zeros(5)
     expected[2] = _earned(small_market, 2, 7, 10_000.0)
     np.testing.assert_allclose(result.pnl[:5], expected, atol=1e-9)
     assert expected[2] != 0.0
 
 
-def test_positions_are_the_shifted_targets(small_market: MarketHistory) -> None:
-    delayed = run(small_market, _settings(DAY_TWO, delay=1))
-    immediate = run(small_market, _settings(DAY_TWO, delay=0))
+def test_positions_are_the_shifted_targets(impl: BacktestImpl, small_market: MarketHistory) -> None:
+    delayed = impl.run(small_market, _settings(DAY_TWO, delay=1))
+    immediate = impl.run(small_market, _settings(DAY_TWO, delay=0))
     assert immediate.positions[2, 0] == pytest.approx(10_000.0)
     assert delayed.positions[3, 0] == pytest.approx(10_000.0)
     assert np.count_nonzero(delayed.positions) == 1
 
 
-def test_parts_add_to_pnl(small_market: MarketHistory) -> None:
-    result = run(
+def test_parts_add_to_pnl(impl: BacktestImpl, small_market: MarketHistory) -> None:
+    result = impl.run(
         small_market, _settings("rank(carry) - 0.5", ("2 Yr", "5 Yr", "10 Yr"), cost_bp=0.3)
     )
     left = result.carry_roll + result.rates - result.funding - result.costs
     np.testing.assert_allclose(result.pnl[:5], left[:5], atol=1e-9)
 
 
-def test_costs_only_when_positions_change(small_market: MarketHistory) -> None:
-    result = run(small_market, _settings("1", cost_bp=0.5, delay=1))
+def test_costs_only_when_positions_change(impl: BacktestImpl, small_market: MarketHistory) -> None:
+    result = impl.run(small_market, _settings("1", cost_bp=0.5, delay=1))
     # held = 0 on day 0, then 10,000 flat: only day 1 pays 0.5 bp x 10,000.
     np.testing.assert_allclose(result.costs[:5], [0.0, 5_000.0, 0.0, 0.0, 0.0], atol=1e-9)
     assert math.isnan(result.costs[5])
 
 
-def test_costs_on_a_sign_flip_count_both_legs(small_market: MarketHistory) -> None:
+def test_costs_on_a_sign_flip_count_both_legs(
+    impl: BacktestImpl, small_market: MarketHistory
+) -> None:
     # Flat on day 0 (no 1-day change yet), short 10,000 from day 1, long on day 2 and short
     # again on day 3: changes of 10,000, 20,000 and 20,000 at 1 bp each.
-    result = run(small_market, _settings(f"if({DAY_TWO}, 1, -1)", cost_bp=1.0, delay=0))
+    result = impl.run(small_market, _settings(f"if({DAY_TWO}, 1, -1)", cost_bp=1.0, delay=0))
     np.testing.assert_allclose(result.costs[:5], [0.0, 10_000.0, 20_000.0, 20_000.0, 0.0])
 
 
@@ -122,13 +136,16 @@ def test_settings_validation_names_the_value() -> None:
         _raw(hedge="sideways")
 
 
-def test_non_finite_cells_contribute_zero_to_every_part(small_market: MarketHistory) -> None:
+@pytest.mark.edge
+def test_non_finite_cells_contribute_zero_to_every_part(
+    impl: BacktestImpl, small_market: MarketHistory
+) -> None:
     carry_roll = small_market.carry_roll.copy()
     carry_roll[2, 7] = math.nan
     broken = dataclasses.replace(small_market, carry_roll=carry_roll)
     tenors = ("5 Yr", "10 Yr")
-    result = run(broken, _settings("1", tenors, delay=0))
-    clean = run(small_market, _settings("1", tenors, delay=0))
+    result = impl.run(broken, _settings("1", tenors, delay=0))
+    clean = impl.run(small_market, _settings("1", tenors, delay=0))
     # On row 2 only the 5 Yr (held 5,000) contributes, to every part.
     notional = 5_000.0 / small_market.dv01[2, 5]
     assert result.carry_roll[2] == pytest.approx(notional * small_market.carry_roll[2, 5])
@@ -143,19 +160,24 @@ def test_non_finite_cells_contribute_zero_to_every_part(small_market: MarketHist
     assert np.isfinite(result.pnl[:5]).all()
 
 
-def test_missing_funding_day_contributes_zero(small_market: MarketHistory) -> None:
+@pytest.mark.edge
+def test_missing_funding_day_contributes_zero(
+    impl: BacktestImpl, small_market: MarketHistory
+) -> None:
     funding = small_market.funding.copy()
     funding[1] = math.nan
     broken = dataclasses.replace(small_market, funding=funding)
-    result = run(broken, _settings("1", ("5 Yr", "10 Yr"), delay=0))
+    result = impl.run(broken, _settings("1", ("5 Yr", "10 Yr"), delay=0))
     assert result.pnl[1] == 0.0
     assert result.carry_roll[1] == 0.0
     assert result.funding[1] == 0.0
     assert np.isfinite(result.pnl[:5]).all()
 
 
-def test_every_array_is_finite_but_the_last_day(small_market: MarketHistory) -> None:
-    result = run(small_market, _settings("yield / (yield - yield)", ("5 Yr", "7 Yr", "10 Yr")))
+def test_every_array_is_finite_but_the_last_day(
+    impl: BacktestImpl, small_market: MarketHistory
+) -> None:
+    result = impl.run(small_market, _settings("yield / (yield - yield)", ("5 Yr", "7 Yr", "10 Yr")))
     assert np.isfinite(result.positions).all()
     for name in ("pnl", "carry_roll", "rates", "funding", "costs"):
         a = getattr(result, name)
@@ -164,31 +186,35 @@ def test_every_array_is_finite_but_the_last_day(small_market: MarketHistory) -> 
     assert result.days == small_market.days
 
 
-def test_missing_tenor_day_flattens_only_that_tenor(small_market: MarketHistory) -> None:
+def test_missing_tenor_day_flattens_only_that_tenor(
+    impl: BacktestImpl, small_market: MarketHistory
+) -> None:
     # The 7 Yr is unpublished on day 3, so its yield (the raw value) is nan then: flat.
-    result = run(small_market, _settings("yield", ("5 Yr", "7 Yr", "10 Yr"), delay=0))
+    result = impl.run(small_market, _settings("yield", ("5 Yr", "7 Yr", "10 Yr"), delay=0))
     assert result.positions[3, 1] == 0.0
     assert result.positions[3, 0] != 0.0
     assert result.positions[3, 2] != 0.0
 
 
-def test_parallel_hedge_on_one_tenor_is_an_error(small_market: MarketHistory) -> None:
+def test_parallel_hedge_on_one_tenor_is_an_error(
+    impl: BacktestImpl, small_market: MarketHistory
+) -> None:
     with pytest.raises(ValueError, match=r"parallel.*at least 2"):
-        run(small_market, _settings("1", hedge="parallel"))
+        impl.run(small_market, _settings("1", hedge="parallel"))
     with pytest.raises(ValueError, match=r"parallel_slope.*at least 3"):
-        run(small_market, _settings("1", ("5 Yr", "10 Yr"), hedge="parallel_slope"))
+        impl.run(small_market, _settings("1", ("5 Yr", "10 Yr"), hedge="parallel_slope"))
 
 
-def test_parallel_hedge_nets_to_zero(small_market: MarketHistory) -> None:
-    result = run(
+def test_parallel_hedge_nets_to_zero(impl: BacktestImpl, small_market: MarketHistory) -> None:
+    result = impl.run(
         small_market, _settings("rank(carry)", ("2 Yr", "5 Yr", "10 Yr"), hedge="parallel")
     )
     np.testing.assert_allclose(result.positions.sum(axis=1), 0.0, atol=1e-9)
 
 
-def test_end_to_end_long_ten_year_earns_carry() -> None:
+def test_end_to_end_long_ten_year_earns_carry(impl: BacktestImpl) -> None:
     market = bundled_history()
-    result = run(market, _settings("1", ("10 Yr",), delay=1))
+    result = impl.run(market, _settings("1", ("10 Yr",), delay=1))
     full = metrics(result, None, None)
     carry = dict(full.parts)["carry_roll"]
     assert carry > 0.0

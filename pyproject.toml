@@ -146,6 +146,16 @@ docstring-code-format = true
 # --------------------------------------------------------------------------
 [tool.pytest.ini_options]
 minversion = "8.0"
+# `exercises/` is outside testpaths, so a plain `pytest` runs only the engine's tests;
+# `pytest exercises/test_returns.py` checks your own version. The repo root is on the path
+# so the exercises can import `tests.test_*` and `exercises.*`.
 testpaths = ["tests"]
-addopts = ["--strict-markers", "--strict-config"]
+pythonpath = ["."]
+# The walkthroughs are opt-in (`pytest -m walkthroughs`): they run the notebooks on the
+# full history. A later `-m` on the command line replaces this one.
+addopts = ["--strict-markers", "--strict-config", "-m", "not walkthroughs"]
+markers = [
+    "walkthroughs: executes the notebooks in walkthroughs/ (needs the walkthroughs group).",
+    "edge: limits and awkward data. Skip with -m 'not edge' while working on an exercise.",
+]
 filterwarnings = ["error"]

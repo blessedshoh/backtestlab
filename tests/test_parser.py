@@ -1,4 +1,8 @@
-"""Parser behaviour: precedence, ordinals, and one test per kind of error, with positions."""
+"""Parser behaviour beyond the core grammar: calls, windows, comparisons, the catalogue.
+
+Precedence, the core errors and the limits are in ``test_parser_core.py``, which exercise 2
+reuses.
+"""
 
 import pytest
 
@@ -8,9 +12,6 @@ from backtestlab.formula import (
     BinOp,
     Call,
     FormulaError,
-    Neg,
-    Number,
-    Ref,
     node_count,
     numbers,
     parse,
@@ -18,26 +19,9 @@ from backtestlab.formula import (
 )
 
 
-def test_precedence_multiplication_binds_tighter() -> None:
-    tree = parse("1 + 2 * 3")
-    product = BinOp("*", Number(2.0, 4, 1), Number(3.0, 8, 2), 6)
-    assert tree == BinOp("+", Number(1.0, 0, 0), product, 2)
-
-
-def test_subtraction_is_left_associative() -> None:
-    tree = parse("1 - 2 - 3")
-    assert tree == BinOp(
-        "-", BinOp("-", Number(1.0, 0, 0), Number(2.0, 4, 1), 2), Number(3.0, 8, 2), 6
-    )
-
-
 def test_ordinals_count_numbers_left_to_right() -> None:
     tree = parse("delta(yield, 20) / ts_std(yield, 60)")
     assert [(n.value, n.ordinal) for n in numbers(tree)] == [(20.0, 0), (60.0, 1)]
-
-
-def test_unary_minus_is_below_multiplication() -> None:
-    assert parse("-yield * 2") == BinOp("*", Neg(Ref("yield", 1), 0), Number(2.0, 9, 0), 7)
 
 
 def test_comparison_is_lowest_precedence() -> None:
@@ -115,19 +99,6 @@ def test_unknown_function_with_suggestion() -> None:
     assert "unknown function `ts_mea`" in str(e)
 
 
-def test_unknown_name_without_suggestion() -> None:
-    e = err("zzzzzz")
-    assert e.position == 0
-    assert e.suggestion is None
-    assert "did you mean" not in str(e)
-
-
-def test_uppercase_name_is_unknown_with_lowercase_suggestion() -> None:
-    e = err("Yield")
-    assert e.position == 0
-    assert e.suggestion == "yield"
-
-
 def test_field_called_as_function() -> None:
     e = err("yield(3)")
     assert e.position == 0
@@ -170,43 +141,12 @@ def test_window_bounds() -> None:
     assert parse("ts_mean(yield, 2520)") is not None
 
 
-def test_unclosed_parenthesis_points_at_the_open_one() -> None:
-    assert err("1 + (2 * 3").position == 4
+def test_unclosed_call_points_at_the_function() -> None:
     assert err("delta(yield, 20").position == 5
-
-
-def test_stray_token() -> None:
-    assert err("1 + 2 )").position == 6
-    assert err("yield carry").position == 6
-    assert err("1 $ 2").position == 2
-    assert err("1 + * 2").position == 4
-    assert err("1 +").position == 3
 
 
 def test_missing_comma() -> None:
     assert err("min(1 2)").position == 6
-
-
-def test_empty_text() -> None:
-    assert err("").position == 0
-    assert err("   ").position == 0
-
-
-def test_over_500_characters() -> None:
-    assert parse("1" + " " * 499) is not None
-    e = err("1" + " " * 500)
-    assert e.position == 500
-    assert "500" in e.message
-
-
-def test_over_200_nodes() -> None:
-    # 100 numbers and 99 operators: 199 nodes, inside the limit.
-    assert node_count(parse("+".join(["1"] * 100))) == 199
-    # 101 numbers and 100 operators: 201 nodes. The 201st node is the last operator.
-    text = "+".join(["1"] * 101)
-    e = err(text)
-    assert "200" in e.message
-    assert e.position == text.rindex("+")
 
 
 def test_comparison_does_not_chain() -> None:
@@ -215,23 +155,5 @@ def test_comparison_does_not_chain() -> None:
     assert parse("(1 < 2) < 3") is not None
 
 
-def test_depth_limit_enforced_without_recursion_error() -> None:
-    e = err("(" * 10_000)
-    assert e.position == 50
-    assert "50" in e.message
-    assert parse("(" * 50 + "1" + ")" * 50) is not None
-
-
-def test_depth_limit_applies_to_unary_minus_and_calls() -> None:
-    assert err("-" * 100).position == 50
+def test_depth_limit_applies_to_calls() -> None:
     assert err("abs(" * 60 + "1" + ")" * 60).position == 200
-    assert parse("-" * 50 + "1") is not None
-
-
-def test_early_error_beats_length_error_but_late_error_does_not() -> None:
-    assert err("1 $ " + " " * 600).position == 2
-    assert err("1" + " " * 600 + "$").position == 500
-
-
-def test_number_too_large_is_an_error_not_infinity() -> None:
-    assert err("9" * 400).position == 0

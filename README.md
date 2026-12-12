@@ -1,16 +1,110 @@
 # backtestlab
 
-A typed rates backtester built on [bondlab](https://github.com/blessedshoh/bondlab): formula-driven
-signals on the U.S. Treasury par curve, DV01-sized books, and curve hedges.
+A typed rates backtester built on [bondlab](https://github.com/blessedshoh/bondlab). You write a
+trading rule for U.S. Treasuries as a short formula, such as `-delta(yield, 20)`, and the library
+tests it on every trading day since 1990: positions in eight constant-maturity par bonds, daily
+dollar P/L split into carry and rate moves, hedges against the curve's level and slope, and the
+usual metrics. Nothing can see the future.
 
-Work in progress (stage 1). Treasury par yields are public-domain data.
+Stage 1 of 3: the library core. The luck tests (bootstrap, random strategies, deflated Sharpe,
+parameter sensitivity) come in stage 2; an API and a website in stage 3.
 
-## Development
+## Why
 
-```bash
-.venv/Scripts/python -m pytest
-.venv/Scripts/python -m mypy
-.venv/Scripts/python -m ruff check .
+- **A backtest is easy to build and easy to fake.** What matters is knowing why most
+  good-looking backtests are wrong, and having the tool catch it. Every number it prints should
+  be explainable, and reproducible from the library in a notebook.
+- **Luck must not look like skill.** A rule that worked in one history out of a hundred, or
+  was the best of two hundred tries, should be reported as such. Stage 2 adds the tests that
+  say so.
+- **Learning while building.** Each idea gets a walkthrough notebook and an exercise, the
+  maths first, then the code, then the checks.
+- **Rates first,** because the Treasury's daily par yield curve is clean, free and public
+  domain.
+
+## What is here
+
+| Folder | What it holds |
+|---|---|
+| `src/backtestlab/` | The library (see below). |
+| `src/backtestlab/data/history.npz` | The returns of the eight maturities on every trading day since 1990, built once from the Treasury's files. |
+| `scripts/build_history.py` | Downloads the Treasury's yearly files and builds or tops up `history.npz`. The only code that touches the network. |
+| `tests/` | What "correct" means. Run with `pytest`. |
+| `walkthroughs/` | One notebook per topic: the maths first, then the code, then the checks. |
+| `exercises/` | Blank versions of three core functions, checked by the engine's own tests. |
+
+| Module | What it does |
+|---|---|
+| `universe.py` | The eight maturities, 3 months to 10 years, and selecting them by label |
+| `market.py` | One day's return of each constant-maturity par bond, split into carry and roll-down and rates; the returns matrix and how to extend it |
+| `storage.py` | Saving and loading the history; `bundled_history()` |
+| `formula/language.py` | Every field and operator of the formula language, in one list |
+| `formula/tree.py`, `formula/parser.py` | The syntax tree, and a recursive-descent parser whose errors point at the character |
+| `formula/evaluate.py` | A tree to a days x maturities array, using only data up to each day |
+| `formula/words.py` | A formula read back in plain English |
+| `factors.py` | Level, slope and curvature from a trailing 250-day PCA, refitted monthly |
+| `hedge.py`, `sizing.py` | Removing parallel (and slope) exposure, then scaling to a $10,000 per bp book |
+| `backtest.py` | The backtest loop: delay, positions, daily P/L by part, costs |
+| `metrics.py` | Sharpe, drawdown, turnover, P/L by year and by part, in sample and out of sample |
+
+| Walkthrough | Exercise |
+|---|---|
+| `01_data_and_returns.ipynb`: the Treasury data, one day's return, carry versus rates, DV01, timing | `exercises/returns.py` |
+| `02_formula_parser.ipynb`: tokens, grammar, recursive descent, errors and limits, no lookahead | `exercises/parser.py` |
+| `03_backtest_and_traps.ipynb`: hedging, sizing, P/L by hand, and lookahead bugs shown on purpose | `exercises/backtest.py` |
+
+Walkthroughs 04 and 05 (the luck tests) will follow in stage 2.
+
+## How it is checked
+
+- Returns on hand-built curves: an unchanged curve has no rate move, a 1 bp parallel rise
+  loses one DV01, a par note on a flat curve earns its coupon over a weekend.
+- The formula parser: one test per kind of error with its position, and a property test that
+  every tree prints and parses back to itself. Hostile text never hangs or overflows.
+- No lookahead: changing any data after a day never changes a position up to that day, over
+  random formulas.
+- Hedged books have no factor exposure; sized books hold exactly $10,000 per bp.
+- The backtest's timing on a six-day market worked by hand: delay 1 earns the day after next,
+  delay 0 the next day.
+
+## Run it
+
+```
+python -m venv .venv
+.venv\Scripts\activate
+pip install -e . --group dev --group walkthroughs
 ```
 
-Licensed under the MIT licence.
+```
+python -m pytest                    the library's tests
+python -m pytest -m walkthroughs    run every notebook from top to bottom
+python -m mypy
+python -m ruff check .
+```
+
+The exercises are not part of a plain `pytest`. After filling one in:
+
+```
+python -m pytest exercises/test_returns.py -m "not edge"    the core first
+python -m pytest exercises/test_returns.py                  then the edge cases
+```
+
+To rebuild or top up the history (downloads the Treasury's yearly files):
+
+```
+python scripts/build_history.py
+```
+
+## Conventions
+
+- Yields in the history are in percent; returns are fractions (0.001 is 0.1%); DV01 is the
+  price change for 1 bp as a fraction of the price.
+- Row *d* of the history is the return from the close of day *d* to the close of day *d+1*.
+  With delay *k*, the position from day *t*'s formula earns the return of row *t+k*. Delay 1
+  is the default; delay 0 is lookahead and exists only to show it.
+- The book is $10,000 of DV01 per basis point. Costs are charged on every change in position;
+  the daily roll of the constant-maturity bonds is not.
+
+Treasury par yields are public-domain data from the U.S. Department of the Treasury.
+
+Licence: MIT.
