@@ -248,7 +248,9 @@ def day_returns(today: TreasuryDay, tomorrow: TreasuryDay) -> DayReturns:
     with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
         curve_0 = par_curve(today)
         curve_1 = par_curve(tomorrow)
-        curve_same = par_curve(same)
+        # Unchanged yields: the re-dated curve has the very inputs of tomorrow's, so the
+        # bootstrap would return the same curve; reuse it (a third of the cost of a day).
+        curve_same = curve_1 if tomorrow.yields == today.yields else par_curve(same)
 
     total: list[float] = []
     carry: list[float] = []

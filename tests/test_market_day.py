@@ -223,7 +223,8 @@ def _around_month_ends() -> list[tuple[date, date]]:
     before its last day -> the last day, and the last day -> the 1st. 2024 is a leap year
     (Feb 28 -> 29 -> Mar 1); February 2023 adds Feb 27 -> 28 -> Mar 1 of a common year.
     August and October 2024 add 28 -> 29 -> 30 (the brief's 1990 days), and three
-    Friday -> Monday (or Tuesday) gaps cross a month end. About 0.9 s a pair.
+    Friday -> Monday (or Tuesday) gaps cross a month end. About 0.6 s a pair (two curves:
+    with unchanged yields ``day_returns`` reuses tomorrow's curve as the re-dated one).
     """
     pairs: set[tuple[date, date]] = set()
     for year, month in [(2023, 2), *((2024, m) for m in range(1, 13))]:

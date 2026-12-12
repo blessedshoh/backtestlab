@@ -9,8 +9,10 @@ Rules of the game
 -----------------
 - Work from walkthroughs/01_data_and_returns.ipynb, not from the engine's source. Look at
   src/backtestlab/market.py only after your version passes.
-- bondlab does the bond maths (curves, bonds, prices, DV01). Your job is to choose which
-  bond to price, on which curve, at which date, and to put each answer in the right place.
+- bondlab does the bond maths (prices, DV01), and two done-for-you helpers below give you
+  the bond and the curves: ``par_instrument`` and ``par_curve``. Your job is to choose
+  which bond to price, on which curve, at which date, and to put each answer in the right
+  place.
 - Yields in a ``TreasuryDay`` are decimals: 0.045 is 4.5%.
 
 Symbols
@@ -26,23 +28,56 @@ from datetime import date
 
 import numpy as np
 from bondlab.curves.discount_curve import DiscountCurve
-from bondlab.curves.interpolation import MonotoneConvex
-from bondlab.data.treasury import TreasuryDay, treasury_curve  # noqa: F401
+from bondlab.data.treasury import Tenor, TreasuryDay
 from bondlab.instruments.base import Bond
-from bondlab.instruments.fixed_rate_bond import FixedRateBond  # noqa: F401
-from bondlab.instruments.zero_coupon import treasury_bill  # noqa: F401
 from bondlab.pricing.curve_pricing import (
     dirty_price_from_curve,  # noqa: F401
     remaining_leg,
 )
 from bondlab.risk.bump import bond_curve_pricer, curve_dv01  # noqa: F401
 
+from backtestlab import market
 from backtestlab.market import DayReturns
 from backtestlab.universe import UNIVERSE  # noqa: F401
 
-SCHEME = MonotoneConvex()  # the Treasury's own curve method
 DAYS_IN_YEAR = 365
 FUNDING_LABEL = "3 Mo"  # the cash leg earns the 3-month yield
+
+
+def par_instrument(tenor: Tenor, issue: date, rate: float) -> Bond:
+    """Done for you. The par bond of ``tenor`` issued on ``issue`` with coupon ``rate``.
+
+    Six months or less is a bill: no coupon, it pays 100 at maturity, a tenor after
+    ``issue``. Longer maturities are notes paying half the coupon every six months.
+
+    The month-end trap. The obvious note, "same day of the month, N years later", is wrong
+    from the 28th on. Take a 10-year note issued on 30 August: it would pay on 30 August
+    and on "30 February", which does not exist, so on the last day of February. bondlab
+    sees a coupon date on a month end and treats that half-year as an odd, longer period
+    (a "stub"), so it pays half the coupon plus a day or so extra, every February, ten
+    times. The note is then worth more than par, the curve built from such notes is bent
+    to match, and the daily return jumps at month ends. The Treasury's own rule for notes
+    dated at a month end is to pay on month ends. So a note issued on the 28th or later
+    here matures on the last day of its maturity month, pays on month ends, and its first
+    coupon covers the one to three extra days from the issue day to the month end. Every
+    later coupon is exactly half the coupon rate.
+
+    It is the engine's ``backtestlab.market.par_instrument``: use it, don't rebuild it.
+    """
+    return market.par_instrument(tenor, issue, rate)
+
+
+def par_curve(day: TreasuryDay) -> DiscountCurve:
+    """Done for you. The discount curve of ``day``, built from its par bonds.
+
+    Each published maturity of the day is one ``par_instrument`` worth exactly 100 on the
+    day: bills at their yield as a simple rate, notes at a clean price of 100. The curve
+    (monotone convex, the Treasury's own method) is the one that prices them all at 100.
+    So today's bond is, by construction, worth 100 on today's curve.
+
+    It is the engine's ``backtestlab.market.par_curve``: use it, don't rebuild it.
+    """
+    return market.par_curve(day)
 
 
 def curve_is_sound(bond: Bond, curve: DiscountCurve, as_of: date) -> bool:
@@ -70,16 +105,15 @@ def day_returns(today: TreasuryDay, tomorrow: TreasuryDay) -> DayReturns:
 
     1. If ``tomorrow.day`` is not after ``today.day``, raise ``ValueError`` with a message
        that names both dates and says "must be after".
-    2. Build three curves with ``treasury_curve(day, SCHEME).curve``: today's, tomorrow's,
-       and "same", which is today's yields dated tomorrow:
-       ``TreasuryDay(day=tomorrow.day, yields=today.yields)``.
+    2. Build three curves with ``par_curve(day)``: today's, tomorrow's, and "same", which
+       is today's yields dated tomorrow: ``TreasuryDay(day=tomorrow.day,
+       yields=today.yields)``.
     3. For each tenor in ``UNIVERSE`` (eight, 3 Mo to 10 Yr):
 
        - If it is missing from either day's ``yields``, every series gets ``math.nan``.
-       - Otherwise issue its par bond today. Maturity: ``tenor.maturity_from(today.day)``.
-         A bill (``tenor.is_bill``) is ``treasury_bill(issue_date=..., maturity_date=...)``;
-         a note is ``FixedRateBond.us_treasury(issue_date=..., maturity_date=...,
-         coupon_rate=today.yields[tenor])``.
+       - Otherwise issue its par bond today: ``par_instrument(tenor, today.day,
+         today.yields[tenor])``. It is a bill or a note as the tenor requires, with the
+         month-end rule already applied (see its docstring for why it matters).
        - Price it with ``dirty_price_from_curve(bond, curve, as_of)``:
          P0 on today's curve as of today, P1 on tomorrow's curve as of tomorrow, Proll on
          the "same" curve as of tomorrow.
