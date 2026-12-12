@@ -1,0 +1,125 @@
+"""Metrics on hand-made results: every expected number is worked by hand."""
+
+import math
+from datetime import date, timedelta
+
+import numpy as np
+import pytest
+
+from backtestlab.backtest import BacktestResult, BacktestSettings
+from backtestlab.metrics import metrics, split_metrics
+
+SETTINGS = BacktestSettings(
+    formula="1",
+    tenors=("5 Yr", "10 Yr"),
+    hedge="none",
+    cost_bp=0.0,
+    delay=1,
+    split=date(2021, 1, 1),
+)
+
+
+def _result(
+    pnl: list[float],
+    *,
+    start: date = date(2020, 12, 28),
+    held: list[list[float]] | None = None,
+    parts: tuple[list[float], list[float], list[float], list[float]] | None = None,
+    settings: BacktestSettings = SETTINGS,
+) -> BacktestResult:
+    n = len(pnl)
+    days = tuple(start + timedelta(days=i) for i in range(n))
+    zeros = [0.0] * (n - 1) + [math.nan]
+    carry, rates, funding, costs = parts or (zeros, zeros, zeros, zeros)
+    positions = np.array(held if held is not None else [[0.0, 0.0]] * n)
+    return BacktestResult(
+        days=days,
+        positions=positions,
+        pnl=np.array(pnl),
+        carry_roll=np.array(carry),
+        rates=np.array(rates),
+        funding=np.array(funding),
+        costs=np.array(costs),
+        settings=settings,
+    )
+
+
+def test_sharpe_of_known_series() -> None:
+    # [1, -1, 1, -1] + 0.1: mean 0.1, deviations +-1, sum of squares 4, sd = sqrt(4/3).
+    result = _result([1.1, -0.9, 1.1, -0.9, math.nan])
+    m = metrics(result, None, None)
+    sd = math.sqrt(4.0 / 3.0)
+    assert m.annual_pnl == pytest.approx(0.1 * 252)
+    assert m.annual_vol == pytest.approx(sd * math.sqrt(252))
+    assert m.sharpe == pytest.approx(0.1 / sd * math.sqrt(252))
+
+
+def test_sharpe_is_nan_for_flat_or_single_day() -> None:
+    assert math.isnan(metrics(_result([1.0, 1.0, 1.0, math.nan]), None, None).sharpe)
+    one = metrics(_result([1.0, math.nan]), None, None)
+    assert math.isnan(one.sharpe)
+    assert math.isnan(one.annual_vol)
+    assert one.annual_pnl == pytest.approx(252.0)
+
+
+def test_drawdown_of_known_series() -> None:
+    # cumulative with a leading 0: 0, 2, 1, -2, 2, 1. Peak 2 (index 1), trough -2 (index 3).
+    m = metrics(_result([2.0, -1.0, -3.0, 4.0, -1.0, math.nan]), None, None)
+    assert m.max_drawdown == pytest.approx(4.0)
+    assert m.max_drawdown_days == 2
+
+
+def test_drawdown_from_the_start_counts_the_opening_zero() -> None:
+    m = metrics(_result([-1.0, -2.0, 3.0, math.nan]), None, None)
+    assert m.max_drawdown == pytest.approx(3.0)
+    assert m.max_drawdown_days == 2
+
+
+def test_no_drawdown_on_a_rising_series() -> None:
+    m = metrics(_result([1.0, 2.0, 3.0, math.nan]), None, None)
+    assert m.max_drawdown == 0.0
+    assert m.max_drawdown_days == 0
+
+
+def test_window_is_start_inclusive_end_exclusive() -> None:
+    result = _result([1.0, 2.0, 4.0, 8.0, math.nan], start=date(2020, 1, 1))
+    m = metrics(result, date(2020, 1, 2), date(2020, 1, 4))  # rows 1 and 2
+    assert m.annual_pnl == pytest.approx(3.0 * 252)
+    assert m.pnl_by_year == ((2020, 6.0),)
+    assert metrics(result, None, date(2020, 1, 2)).pnl_by_year == ((2020, 1.0),)
+    assert metrics(result, date(2020, 1, 4), None).pnl_by_year == ((2020, 8.0),)
+
+
+def test_split_boundaries_and_years() -> None:
+    # Days: Dec 28, 29, 30, 31 of 2020, then Jan 1, 2 of 2021 (last is nan).
+    result = _result([1.0, 2.0, 3.0, 4.0, 5.0, math.nan])
+    s = split_metrics(result)
+    assert s.in_sample.pnl_by_year == ((2020, 10.0),)
+    assert s.out_of_sample.pnl_by_year == ((2021, 5.0),)
+    assert s.full.pnl_by_year == ((2020, 10.0), (2021, 5.0))
+    assert s.in_sample.annual_pnl == pytest.approx(2.5 * 252)
+    assert s.out_of_sample.annual_pnl == pytest.approx(5.0 * 252)
+
+
+def test_turnover_and_average_exposure_on_a_hand_made_book() -> None:
+    held = [[0.0, 0.0], [1000.0, 0.0], [1000.0, -500.0], [-1000.0, -500.0], [9.0, 9.0]]
+    m = metrics(_result([0.0, 0.0, 0.0, 0.0, math.nan], held=held), None, None)
+    # Sum |change|: 0, 1000, 500, 2000 over 4 days; x 252 / 10,000.
+    assert m.turnover == pytest.approx(3500.0 / 4 * 252 / 10_000)
+    assert m.avg_abs_dv01 == pytest.approx((750.0, 250.0))
+
+
+def test_parts_are_totals_in_order() -> None:
+    nan = math.nan
+    parts = ([1.0, 2.0, nan], [0.5, 0.5, nan], [0.1, 0.1, nan], [0.0, 0.2, nan])
+    m = metrics(_result([1.4, 2.2, nan], parts=parts), None, None)
+    assert [name for name, _ in m.parts] == ["carry_roll", "rates", "funding", "costs"]
+    np.testing.assert_allclose([v for _, v in m.parts], [3.0, 1.0, 0.2, 0.2])
+
+
+def test_empty_window_is_nan_not_an_error() -> None:
+    m = metrics(_result([1.0, 2.0, math.nan]), date(2030, 1, 1), None)
+    assert math.isnan(m.annual_pnl)
+    assert math.isnan(m.sharpe)
+    assert m.pnl_by_year == ()
+    assert m.max_drawdown == 0.0

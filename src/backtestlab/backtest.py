@@ -1,0 +1,178 @@
+r"""The backtest loop: formula text in, daily dollar P/L out.
+
+Timing (r(d) is the return from the close of day d to the close of day d+1): the formula
+read on day *t* gives a target position; with delay *k* it is held over r(t+k), so
+``held[d] = target[d - delay]`` and is 0 before the first target.
+
+References
+----------
+.. [1] Fabozzi, F. J., *Fixed Income Mathematics*, 4th ed., McGraw-Hill, 2006, ch. 4
+   (dollar duration and DV01: a position of :math:`h` dollars per bp holds :math:`h / DV01`
+   of price exposure).
+.. [2] Grinold, R. C. and Kahn, R. N., *Active Portfolio Management*, 2nd ed., McGraw-Hill,
+   1999, ch. 16 (implementation delay and transaction costs in a backtest).
+"""
+
+import math
+from dataclasses import dataclass
+from datetime import date
+from typing import Literal, get_args
+
+import numpy as np
+from numpy.typing import NDArray
+
+from backtestlab.factors import trailing_factors
+from backtestlab.formula.evaluate import evaluate
+from backtestlab.formula.parser import parse
+from backtestlab.hedge import HedgeMode, hedge
+from backtestlab.market import MarketHistory
+from backtestlab.sizing import size
+from backtestlab.universe import UNIVERSE, select
+
+Array = NDArray[np.float64]
+
+BOOK_DV01 = 10_000.0
+
+
+@dataclass(frozen=True, slots=True)
+class BacktestSettings:
+    """What to run: the formula, the maturities, the hedge, the costs and the split.
+
+    ``cost_bp`` is the cost in basis points of price per unit of DV01 traded (so $ per
+    $-DV01 changed); ``delay`` is the days between reading the formula and holding the
+    position; ``split`` is the first out-of-sample day for ``split_metrics``.
+    """
+
+    formula: str
+    tenors: tuple[str, ...]
+    hedge: HedgeMode
+    cost_bp: float
+    delay: Literal[0, 1]
+    split: date
+
+    def __post_init__(self) -> None:
+        """Reject settings that cannot run, naming the value."""
+        if not self.formula.strip():
+            msg = "formula is empty; write one such as '-delta(yield, 20)'"
+            raise ValueError(msg)
+        if not math.isfinite(self.cost_bp) or self.cost_bp < 0.0:
+            msg = f"cost_bp must be a finite number of at least 0; got {self.cost_bp}"
+            raise ValueError(msg)
+        if self.delay not in get_args(Literal[0, 1]):
+            msg = f"delay must be 0 or 1; got {self.delay!r}"
+            raise ValueError(msg)
+        if self.hedge not in get_args(HedgeMode):
+            msg = f"hedge must be one of {get_args(HedgeMode)}; got {self.hedge!r}"
+            raise ValueError(msg)
+        try:
+            select(self.tenors)
+        except ValueError as error:
+            msg = f"tenors {self.tenors!r} cannot be selected: {error}"
+            raise ValueError(msg) from error
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class BacktestResult:
+    """Positions and daily dollar P/L, one row per stored day.
+
+    ``positions`` is ``D x M`` in $ per bp (columns in maturity order): the position held
+    over r(d). ``pnl``, ``carry_roll``, ``rates``, ``funding`` and ``costs`` are ``(D,)``
+    in $ with ``pnl = carry_roll + rates - funding - costs``; the last day is ``nan``
+    (tomorrow is unknown). Equality is identity: compare the arrays with numpy.
+    """
+
+    days: tuple[date, ...]
+    positions: Array
+    pnl: Array
+    carry_roll: Array
+    rates: Array
+    funding: Array
+    costs: Array
+    settings: BacktestSettings
+
+
+def _shift(target: Array, delay: int) -> Array:
+    held: Array = np.zeros_like(target)
+    held[delay:] = target[: len(target) - delay]
+    return held
+
+
+def run(market: MarketHistory, settings: BacktestSettings) -> BacktestResult:
+    r"""Run the formula over the history and return positions and dollar P/L.
+
+    With :math:`h_{d,i}` the held DV01 in $ per bp and :math:`n_{d,i} = h_{d,i} /
+    \mathrm{dv01}_{d,i}` the notional it implies, over r(d):
+
+    .. math::
+        \mathrm{part}_d = \sum_i n_{d,i}\,\mathrm{part}_{d,i}, \quad
+        \mathrm{funding}_d = f_d \sum_i n_{d,i}, \quad
+        \mathrm{costs}_d = c \sum_i |h_{d,i} - h_{d-1,i}|
+
+    for ``part`` in carry_roll and rates, with :math:`c` = ``cost_bp``, :math:`h_{-1} = 0`
+    and ``pnl = carry_roll + rates - funding - costs``. A held cell counts only on a day
+    when its ``total``, ``carry_roll``, ``rates`` and ``dv01`` are finite (and ``dv01`` is
+    positive); otherwise it adds 0 to every part. A day with no ``funding`` adds 0 for
+    every cell. Costs depend on the held positions only. The roll is not charged.
+    The target is the formula, evaluated on the selected maturities, hedged (``parallel_slope``
+    on trailing 250-day factors), then sized to a $10,000 per bp book (Fabozzi [1]; delay and
+    costs after Grinold and Kahn [2]).
+
+    Raises
+    ------
+    FormulaError
+        If the formula text does not parse or does not evaluate.
+    ValueError
+        If the hedge needs more maturities than are selected (naming the mode and count).
+
+    References
+    ----------
+    .. [1] Fabozzi, *Fixed Income Mathematics*, 4th ed., ch. 4.
+    .. [2] Grinold and Kahn, *Active Portfolio Management*, 2nd ed., ch. 16.
+    """
+    columns = select(settings.tenors)
+    labels = tuple(UNIVERSE[i].label for i in columns)
+    raw = evaluate(parse(settings.formula), market, columns)
+    factors = (
+        trailing_factors(market, columns)
+        if settings.hedge == "parallel_slope" and len(columns) >= 3  # noqa: PLR2004
+        else None
+    )
+    target = size(hedge(raw, settings.hedge, factors, labels), BOOK_DV01)
+    held = _shift(target, settings.delay)
+
+    cols = list(columns)
+    carry_roll, rates, dv01 = (
+        market.carry_roll[:, cols],
+        market.rates[:, cols],
+        market.dv01[:, cols],
+    )
+    funding_rate = market.funding
+    usable = (
+        np.isfinite(market.total[:, cols])
+        & np.isfinite(carry_roll)
+        & np.isfinite(rates)
+        & np.isfinite(dv01)
+        & (dv01 > 0.0)
+        & np.isfinite(funding_rate)[:, None]
+    )
+    safe_dv01 = np.where(usable, dv01, 1.0)
+    notional = np.where(usable, held / safe_dv01, 0.0)
+    carry_part = (notional * np.where(usable, carry_roll, 0.0)).sum(axis=1)
+    rates_part = (notional * np.where(usable, rates, 0.0)).sum(axis=1)
+    funding_part = notional.sum(axis=1) * np.where(np.isfinite(funding_rate), funding_rate, 0.0)
+    change = np.abs(np.diff(held, axis=0, prepend=np.zeros((1, held.shape[1]))))
+    cost_part = settings.cost_bp * change.sum(axis=1)
+
+    pnl = carry_part + rates_part - funding_part - cost_part
+    for series in (pnl, carry_part, rates_part, funding_part, cost_part):
+        series[-1] = math.nan
+    return BacktestResult(
+        days=market.days,
+        positions=held,
+        pnl=pnl,
+        carry_roll=carry_part,
+        rates=rates_part,
+        funding=funding_part,
+        costs=cost_part,
+        settings=settings,
+    )
