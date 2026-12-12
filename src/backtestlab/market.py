@@ -2,7 +2,7 @@
 
 Each universe tenor is a par instrument issued on the day: a bill for six months or
 less, a par note otherwise (bondlab's reading of the Treasury's curve; notes issued from
-the 28th on follow the end-of-month cycle, see ``par_instrument``). Holding it from
+the 28th on pay on the end-of-month cycle, see ``par_instrument``). Holding it from
 the close of day *t* to the close of day *t+1* is repriced on the discount curves of the
 two days.
 
@@ -20,7 +20,7 @@ import calendar
 import itertools
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 
 import numpy as np
@@ -33,7 +33,11 @@ from bondlab.instruments.fixed_rate_bond import FixedRateBond
 from bondlab.instruments.zero_coupon import treasury_bill
 from bondlab.pricing.curve_pricing import dirty_price_from_curve, remaining_leg
 from bondlab.risk.bump import bond_curve_pricer, curve_dv01
-from bondlab.time.daycount import Act365Fixed
+from bondlab.time.calendars import UnitedStates
+from bondlab.time.conventions import BusinessDayConvention
+from bondlab.time.daycount import Act365Fixed, ActActICMA
+from bondlab.time.frequency import Frequency
+from bondlab.time.schedule import DateGeneration
 from numpy.typing import NDArray
 
 from backtestlab.universe import UNIVERSE
@@ -93,32 +97,39 @@ def par_instrument(tenor: Tenor, issue: date, rate: float) -> Bond:
 
     A tenor of six months or less is a bill, ``treasury_bill`` maturing on
     ``tenor.maturity_from(issue)`` (bondlab's reading of the Treasury curve). A longer one
-    is a semiannual note, ``FixedRateBond.us_treasury`` with coupon ``rate``, whose dates
-    depend on the issue day of the month :math:`d`:
+    is a semiannual note with coupon ``rate`` on bondlab's US Treasury conventions
+    (``FixedRateBond.us_treasury``: ACT/ACT ICMA, SIFMA calendar, Following, T+1), always
+    maturing on the exact tenor :math:`M` = ``tenor.maturity_from(issue)``. Its coupon
+    dates depend on the issue day of the month :math:`d`:
 
-    * :math:`d \le 27`: it matures on ``tenor.maturity_from(issue)``, the same day of the
-      month, and pays on that day every six months. No coupon date is a month end.
-    * :math:`d \ge 28`: it follows the end-of-month cycle. It matures on the last day of
-      the maturity month and pays on the last day of every sixth month; its first coupon
-      is on the last day of the sixth month after issue. If ``issue`` is not itself a month
-      end, that first coupon is long by the one to three days from ``issue`` to the month
-      end, and pays those days at the full rate (ACT/ACT ICMA quasi-periods).
+    * :math:`d \le 27`: it pays on day :math:`d` every six months; every period is regular
+      and no coupon date is a month end.
+    * :math:`d \ge 28`: it pays on the **month-end cycle**, the last day of every sixth
+      month from issue. The first coupon, on the last day of the sixth month after issue,
+      is long by the :math:`k` days from ``issue`` to its month end (none if ``issue`` is a
+      month end); the last period runs from the last cycle date before :math:`M` to
+      :math:`M` and is short by the days from :math:`M` to its month end (none if
+      :math:`M` is a month end). Both stubs accrue pro rata over their notional
+      month-end-to-month-end half-year :math:`N` (ICMA Rule 251): first coupon
+      :math:`\tfrac{c}{2}(1 + k/N)`, last :math:`\tfrac{c}{2}\,(M - s)/N` from its start
+      :math:`s`. Every other coupon is exactly :math:`c/2`.
 
-    Why the split. bondlab 0.3.1 builds a note maturing on day :math:`d \ge 28` that is
-    not a month end (say 2000-08-30) with the backward dates 2000-02-29, 1999-08-30,
-    1999-02-28, ... and then, because each February date *is* a month end, treats each
-    period ending there as a long stub against the end-of-month quasi-period
-    (08-31 to 02-28): every such coupon is :math:`c/2 + c\,k/(2 \cdot 184)` instead of
-    :math:`c/2`, with :math:`k` the days from :math:`d` to the 31st. The same happens on
-    the 30th of 30-day months. A par note then carries one to three spurious days of
-    coupon on each such date (10 to 30 over a 10-year note), the curve that prices it at
-    par is distorted with it, and the constant-maturity return jumps at month ends
-    (defect D1: +0.18 % from 1990-08-30 to 08-31 for the 10 Yr with its yield unchanged,
-    against 0.024 % of accrual). With the rule above no period of a note is a false stub.
+    Why. bondlab 0.3.1's ``us_treasury`` with ``maturity_from`` dates a note issued on
+    the 28th or later on the same day of the month, so some coupon dates are clamped to,
+    or fall on, a month end (Feb 28/29, or the 30th of a 30-day month). bondlab then
+    takes the end-of-month rule from the *period end*: it treats each period ending on
+    such a date as a long stub against the end-of-month quasi-period and pays
+    :math:`c/2` plus the extra days pro rata over that quasi-period, on every such date.
+    The par note overpays, the curve that prices it at par is distorted with it, and the
+    constant-maturity return jumps at month ends (defect D1: +0.18 % from 1990-08-30 to
+    08-31 for the 10 Yr with its yield unchanged, against 0.024 % of accrual).
 
-    The month-end cycle is the Treasury's own for notes dated at a month end (the 2-, 5-
-    and 7-year notes are issued and mature on the last day of a month); from the 28th on,
-    it is the only cycle on which bondlab's backward dates and its accrual agree.
+    The short last period is built here, not left to bondlab: given a maturity off the
+    month-end cycle bondlab's regularity test (six months back from :math:`M`, the
+    end-of-month rule taken from :math:`M`) calls e.g. 2024-02-29 to 2024-08-30 a
+    regular period and would pay a full :math:`c/2`; its notional period is set to the
+    month-end half-year around it instead. The maturity stays exact so the curve's
+    pillars, one per tenor, move one calendar day a day.
 
     Raises
     ------
@@ -130,10 +141,11 @@ def par_instrument(tenor: Tenor, issue: date, rate: float) -> Bond:
     ----------
     .. [1] U.S. Department of the Treasury, *Uniform Offering Circular*, 31 CFR Part 356,
        Appendix B (price and accrued-interest formulas for notes and bonds): a regular
-       half-year pays :math:`c/2` whatever its number of days, and a long first interest
-       period pays the extra days pro rata.
+       half-year pays :math:`c/2` whatever its number of days; irregular first periods
+       are paid pro rata. Notes dated at a month end (the 2-, 5- and 7-year) pay on
+       month ends: the month-end coupon cycle used here from the 28th on.
     .. [2] ICMA, *Rule 251*: actual/actual accrual over notional (quasi-coupon) periods,
-       which is how bondlab prices the long first coupon.
+       for the long first and the short last coupon.
     .. [3] U.S. Department of the Treasury, *Treasury Yield Curve Methodology*: bills of
        six months or less, par notes beyond.
     """
@@ -150,16 +162,35 @@ def _par_note(tenor: Tenor, issue: date, rate: float) -> FixedRateBond:
             f"{_COUPON_MONTHS}-month coupon periods, so its note would start with a stub"
         )
         raise ValueError(msg)
+    maturity = tenor.maturity_from(issue)
     if issue.day < _EOM_CYCLE_FROM_DAY:
-        return FixedRateBond.us_treasury(
-            issue_date=issue, maturity_date=tenor.maturity_from(issue), coupon_rate=rate
-        )
-    return FixedRateBond.us_treasury(
+        return FixedRateBond.us_treasury(issue_date=issue, maturity_date=maturity, coupon_rate=rate)
+    last_cycle = _month_end_after(maturity, -_COUPON_MONTHS)
+    cycle_end = _month_end_after(maturity, 0)
+    # ``us_treasury``'s conventions, spelled out because it has no penultimate date.
+    note = FixedRateBond.create(
         issue_date=issue,
-        maturity_date=_month_end_after(issue, tenor.months),
+        maturity_date=maturity,
         coupon_rate=rate,
+        frequency=Frequency.SEMIANNUAL,
+        day_count=ActActICMA(),
+        calendar=UnitedStates(),
+        business_day_convention=BusinessDayConvention.FOLLOWING,
+        termination_business_day_convention=BusinessDayConvention.UNADJUSTED,
+        date_generation=DateGeneration.BACKWARD,
+        end_of_month=True,
+        settlement_days=1,
+        ex_dividend_days=0,
+        face=100.0,
+        redemption=100.0,
         first_coupon_date=_month_end_after(issue, _COUPON_MONTHS),
+        penultimate_coupon_date=last_cycle,
     )
+    if maturity == cycle_end:
+        return note
+    *body, last = note.schedule.periods
+    short = replace(last, is_stub=True, reference_start=last_cycle, reference_end=cycle_end)
+    return replace(note, schedule=replace(note.schedule, periods=(*body, short)))
 
 
 def par_curve(day: TreasuryDay) -> DiscountCurve:

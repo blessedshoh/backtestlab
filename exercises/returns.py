@@ -48,19 +48,24 @@ def par_instrument(tenor: Tenor, issue: date, rate: float) -> Bond:
     """Done for you. The par bond of ``tenor`` issued on ``issue`` with coupon ``rate``.
 
     Six months or less is a bill: no coupon, it pays 100 at maturity, a tenor after
-    ``issue``. Longer maturities are notes paying half the coupon every six months.
+    ``issue``. Longer maturities are notes paying half the coupon every six months and
+    100 at maturity, exactly a tenor after ``issue`` (``tenor.maturity_from(issue)``).
 
-    The month-end trap. The obvious note, "same day of the month, N years later", is wrong
-    from the 28th on. Take a 10-year note issued on 30 August: it would pay on 30 August
-    and on "30 February", which does not exist, so on the last day of February. bondlab
-    sees a coupon date on a month end and treats that half-year as an odd, longer period
-    (a "stub"), so it pays half the coupon plus a day or so extra, every February, ten
-    times. The note is then worth more than par, the curve built from such notes is bent
-    to match, and the daily return jumps at month ends. The Treasury's own rule for notes
-    dated at a month end is to pay on month ends. So a note issued on the 28th or later
-    here matures on the last day of its maturity month, pays on month ends, and its first
-    coupon covers the one to three extra days from the issue day to the month end. Every
-    later coupon is exactly half the coupon rate.
+    The month-end trap. The obvious note, "pay on the same day of the month as the issue",
+    is wrong from the 28th on. Take a 10-year note issued on 30 August: it would pay on
+    30 August and on "30 February", which does not exist, so on the last day of February.
+    bondlab sees a coupon date on a month end and treats that half-year as an odd, longer
+    period (a "stub"), so it pays half the coupon plus a day or so extra, every February,
+    ten times. The note then pays more than a correct par note at that yield, the curve
+    built from such notes is bent to match, and the daily return jumps at month ends.
+
+    The fix follows the Treasury's own rule for notes dated at a month end: pay on month
+    ends. A note issued on the 28th or later here pays on the last day of every sixth
+    month. Its first coupon is a little long (it also covers the one to three days from
+    the issue day to the month end) and its last coupon a little short (from the last
+    month end to the exact maturity); each is paid for its actual days. Every coupon in
+    between is exactly half the coupon rate. The maturity stays exact, so the curve's
+    points move one day a day and nothing jumps at the month end.
 
     It is the engine's ``backtestlab.market.par_instrument``: use it, don't rebuild it.
     """
@@ -70,10 +75,11 @@ def par_instrument(tenor: Tenor, issue: date, rate: float) -> Bond:
 def par_curve(day: TreasuryDay) -> DiscountCurve:
     """Done for you. The discount curve of ``day``, built from its par bonds.
 
-    Each published maturity of the day is one ``par_instrument`` worth exactly 100 on the
-    day: bills at their yield as a simple rate, notes at a clean price of 100. The curve
-    (monotone convex, the Treasury's own method) is the one that prices them all at 100.
-    So today's bond is, by construction, worth 100 on today's curve.
+    Each published maturity of the day is one ``par_instrument``: a note at a clean price
+    of 100, a bill at its yield read as a simple rate (so a bill is worth a little under
+    100: it pays 100 at maturity). The curve (monotone convex, the Treasury's own method)
+    is the one that prices every one of them exactly so. Today's note is therefore worth
+    100 on today's curve, and today's bill 100 discounted at its yield.
 
     It is the engine's ``backtestlab.market.par_curve``: use it, don't rebuild it.
     """

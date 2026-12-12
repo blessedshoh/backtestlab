@@ -165,55 +165,77 @@ SIX_MONTH = UNIVERSE.index(next(t for t in UNIVERSE if t.label == "6 Mo"))
 
 @pytest.mark.edge
 @pytest.mark.parametrize(
-    ("today", "tomorrow", "label", "coupon_days", "bill_days"),
+    ("today", "tomorrow", "label", "years", "bill_days", "last_days"),
     [
-        # 1990-08-30 -> 08-31: both notes mature 2000-08-31 (1997-08-31) and pay on month
-        # ends; the 08-30 one has a long first coupon to 1991-02-28, one day longer.
-        ((date(1990, 8, 30), AUG_30_1990), (date(1990, 8, 31), AUG_31_1990), "10 Yr", 1, 181),
-        ((date(1990, 8, 30), AUG_30_1990), (date(1990, 8, 31), AUG_31_1990), "7 Yr", 1, 181),
-        # 1990-10-29 -> 10-30: both mature 2000-10-31 with a long first coupon to 1991-04-30;
-        # the 10-29 one accrues one day more (2 days of the quasi-period 04-30..10-31).
-        ((date(1990, 10, 29), OCT_29_1990), (date(1990, 10, 30), OCT_30_1990), "10 Yr", 1, 182),
+        # 1990-08-30 -> 08-31: the 08-30 note has a long first coupon to 1991-02-28 (one
+        # day more than the 08-31 note's) and a short last one, 2000-02-29 to 08-30.
+        ((date(1990, 8, 30), AUG_30_1990), (date(1990, 8, 31), AUG_31_1990), "10 Yr", 10, 181, 183),
+        ((date(1990, 8, 30), AUG_30_1990), (date(1990, 8, 31), AUG_31_1990), "7 Yr", 7, 181, 183),
+        # 1990-10-29 -> 10-30: first coupons to 1991-04-30 (2 and 1 extra days), last
+        # periods 2000-04-30 to 10-29 and to 10-30.
+        (
+            (date(1990, 10, 29), OCT_29_1990),
+            (date(1990, 10, 30), OCT_30_1990),
+            "10 Yr",
+            10,
+            182,
+            182,
+        ),
     ],
 )
-def test_month_end_note_with_unchanged_yield_earns_one_extra_day_of_coupon(
+def test_month_end_note_with_unchanged_yield_earns_about_a_day_of_coupon(
     impl: MarketImpl,
     today: tuple[date, tuple[float, ...]],
     tomorrow: tuple[date, tuple[float, ...]],
     label: str,
-    coupon_days: int,
+    years: int,
     bill_days: int,
+    last_days: int,
 ) -> None:
     """Defect D1, the brief's examples: the note's yield is unchanged, so it earns accrual.
 
-    Hand derivation. Near a month end both days' notes of a tenor mature on the same month
-    end and pay on month ends; today's has the longer first coupon. With the coupon ``c``
-    (percent) unchanged, its flows are tomorrow's par note's flows plus
-    ``c * coupon_days / (2 * 184)`` on the first coupon date: ACT/ACT (ICMA), the extra
-    day(s) fall in a quasi-period of 184 days (the last day of February or April to the
-    last day of August or October). That first coupon date is exactly the 6 Mo bill's
-    maturity from tomorrow, a pillar, so its discount factor from tomorrow is
-    ``1 / (1 + y6 * bill_days / 365)`` (a bill is a simple ACT/365 rate). Today's note is
-    a bootstrap instrument of today's curve, so ``P0 = 100``; tomorrow's twin is one of
-    tomorrow's, at 100. Hence ``total = c * coupon_days / 368 / (1 + y6 * bill_days/365)
-    / 100``, about one day's accrual. Built on the old code it was 0.00182 (10 Yr, 8.86 %
-    against 0.00024 of accrual) and -0.00135 for 1990-10-29.
+    Hand derivation, per 100 face, ``c`` the unchanged coupon in percent. Both days' notes
+    mature on the exact tenor (today's one day earlier) and pay on the same month ends in
+    between; every half-year coupon between the stubs is ``c/2`` on both. They differ in:
 
-    The same holds for ``carry_roll`` on today's yields re-dated to tomorrow, with today's
-    6 Mo yield; tomorrow's curve and the re-dated one agree at this tenor, so ``rates`` is
-    the difference of the two discount factors only.
+    * the long first coupon: today's has one more day, ``c / (2 * 184)`` (the quasi-period
+      from the end of February or April to the end of August or October has 184 days),
+      paid on the 6 Mo bill's maturity from tomorrow, a pillar with discount factor
+      ``D6 = 1 / (1 + y6 * bill_days / 365)``: ``A = c / 368 * D6``;
+    * the short last coupon and redemption: today's ``100 + L`` with
+      ``L = c/2 * last_days / 184`` one day before tomorrow's ``100 + L + c/368``. With
+      ``DF`` the discount factor to tomorrow's maturity and ``f`` the forward rate over
+      that last day, the difference is ``B = DF * ((100 + L)(exp(f/365) - 1) - c/368)``.
+
+    Today's note is a pillar of today's curve, so ``P0 = 100``; tomorrow's is one of
+    tomorrow's, at 100. So ``total = (A + B) / 100``. ``B`` is a near-cancellation (a day
+    of forward on the price against a day of coupon) and is bracketed, not computed: the
+    7 Yr and 10 Yr par yields of these days are within 0.2 percentage points, so ``f`` is
+    within 1 point of the zero rate ``z = 2 ln(1 + c/200)``, and ``DF`` within 10 % of the
+    flat-curve ``(1 + c/200) ** (-2 * years)``. The bracket is about 10 % of ``A`` wide; the
+    old code gave 0.00182 (10 Yr, 8.86 %) and -0.00135 for 1990-10-29, far outside.
+
+    ``carry_roll`` is the same with today's yields re-dated, so today's 6 Mo yield in
+    ``A`` (the long end is the same: the yield is unchanged).
     """
     index = UNIVERSE.index(next(t for t in UNIVERSE if t.label == label))
     coupon = today[1][index]
     assert tomorrow[1][index] == coupon  # the yield is unchanged
     result = impl.day_returns(_percent_day(*today), _percent_day(*tomorrow))
-    extra = coupon * coupon_days / 368.0 / 100.0
-    total = extra / (1.0 + tomorrow[1][SIX_MONTH] / 100.0 * bill_days / 365.0)
-    carry = extra / (1.0 + today[1][SIX_MONTH] / 100.0 * bill_days / 365.0)
-    # The bootstrap reprices every instrument to 1e-12 on a price of 100.
-    assert abs(result.total[index] - total) <= 1e-12
-    assert abs(result.carry_roll[index] - carry) <= 1e-12
-    assert abs(result.rates[index] - (total - carry)) <= 1e-12
+    last = coupon / 2.0 * last_days / 184.0
+    zero = 2.0 * math.log(1.0 + coupon / 200.0)
+    flat = (1.0 + coupon / 200.0) ** (-2 * years)
+    corners = [
+        df * ((100.0 + last) * (math.exp(f / 365.0) - 1.0) - coupon / 368.0)
+        for f in (zero - 0.01, zero + 0.01)
+        for df in (0.9 * flat, 1.1 * flat)
+    ]
+    for value, six_month in (
+        (result.total[index], tomorrow[1][SIX_MONTH]),
+        (result.carry_roll[index], today[1][SIX_MONTH]),
+    ):
+        first = coupon / 368.0 / (1.0 + six_month / 100.0 * bill_days / 365.0)
+        assert (first + min(corners)) / 100.0 <= value <= (first + max(corners)) / 100.0
 
 
 def _around_month_ends() -> list[tuple[date, date]]:
