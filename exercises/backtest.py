@@ -25,7 +25,7 @@ Symbols
 -------
 h[d, i]   the DV01 held in maturity i over r(d), in $ per bp
 n[d, i]   h[d, i] / dv01[d, i], the notional that DV01 implies ($ of bond)
-c         cost_bp, the cost per $ of DV01 traded
+c         cost_bp, a cost in bp of yield: changing the DV01 held by h $/bp costs c * h $
 """
 
 import math  # noqa: F401
@@ -91,7 +91,9 @@ def daily_parts(
 
     - A cell counts on day d only if its ``total``, ``carry_roll``, ``rates`` and ``dv01``
       are all finite, its ``dv01`` is positive, and the day's ``funding`` is finite.
-      Otherwise it adds exactly 0 to every part (``edge`` tests).
+      Otherwise it adds exactly 0 to every part (``edge`` tests). The history fills in
+      ``funding`` on a day without a 3-month yield (the last one published, over the
+      day's gap), so in practice it is missing only before the first 3-month yield.
     - Costs depend on ``held`` only, whatever the data.
     - The last day of every part is ``nan``: its return is not known yet.
     """

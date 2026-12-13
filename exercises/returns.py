@@ -67,7 +67,10 @@ def par_instrument(tenor: Tenor, issue: date, rate: float) -> Bond:
     the issue day to the month end) and its last coupon a little short (from the last
     month end to the exact maturity); each is paid for its actual days. Every coupon in
     between is exactly half the coupon rate. The maturity stays exact, so the curve's
-    points move one day a day and nothing jumps at the month end.
+    points move one day a day and nothing jumps at the month end. (February is the
+    calendar's own exception: from 28 to 29 February of a leap year a point maturing in
+    a common year stays on 28 February, and from 28 February to 1 March of a common year
+    one maturing in a leap year moves two days, over 29 February.)
 
     It is the engine's ``backtestlab.market.par_instrument``: use it, don't rebuild it.
     """
