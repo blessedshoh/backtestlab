@@ -1,7 +1,9 @@
 """Properties of the parser: printing then parsing is the identity, and parsing never misbehaves."""
 
 import string
-import time
+import sys
+from collections import Counter
+from types import FrameType
 
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -21,6 +23,7 @@ from backtestlab.formula import (
     parse,
     to_text,
 )
+from backtestlab.formula import parser as parser_module
 
 _BINOPS: tuple[BinOpName, ...] = ("+", "-", "*", "/", "<", ">", "<=", ">=", "==", "!=")
 
@@ -86,18 +89,54 @@ _TEXTS = st.one_of(
 )
 
 
-@given(_TEXTS)
-@settings(max_examples=1000, deadline=None)
-def test_parse_returns_a_tree_or_raises_formula_error_quickly(text: str) -> None:
-    started = time.perf_counter()
+# Calls into parser.py per token scanned. Each token goes through at most the five grammar
+# levels (expression, sum, term, unary, primary), each with one or two operator checks, an
+# advance and the depth and node counters: about ten calls (the worst of 20,000 random texts
+# is 9.9, for nested opening brackets). Twice that leaves room without hiding a quadratic.
+_CALLS_PER_TOKEN = 20
+
+
+def _parse_counting_calls(text: str) -> tuple[Node | FormulaError, Counter[str]]:
+    """Parse ``text`` and count the function calls made inside ``parser.py``, by name."""
+    calls: Counter[str] = Counter()
+    source = parser_module.__file__
+
+    def profile(frame: FrameType, event: str, _arg: object) -> None:
+        if event == "call" and frame.f_code.co_filename == source:
+            calls[frame.f_code.co_name] += 1
+
     outcome: Node | FormulaError
+    sys.setprofile(profile)
     try:
         outcome = parse(text)
     except FormulaError as error:
         outcome = error
-    assert time.perf_counter() - started < 0.05
+    finally:
+        sys.setprofile(None)
+    return outcome, calls
+
+
+@given(_TEXTS)
+@settings(max_examples=1000, deadline=None)
+def test_parse_returns_a_tree_or_raises_formula_error_in_linear_work(text: str) -> None:
+    """Parsing does work linear in the text: a deterministic count, not a stopwatch.
+
+    Every scan but the last consumes at least one character, so there are at most
+    ``len(text) + 1`` scans, and at most ``_CALLS_PER_TOKEN`` calls per scan.
+    """
+    outcome, calls = _parse_counting_calls(text)
+    assert calls["_scan"] <= len(text) + 1
+    assert sum(calls.values()) <= _CALLS_PER_TOKEN * (calls["_scan"] + 1)
     if isinstance(outcome, FormulaError):
         assert 0 <= outcome.position <= max(len(text), 500)
         assert outcome.message
     else:
         assert isinstance(outcome, Number | Ref | Call | Neg | BinOp)
+
+
+def test_ten_thousand_brackets_stop_at_the_depth_limit() -> None:
+    """The worst text for the stack: it fails at the 51st bracket, after 51 scans."""
+    outcome, calls = _parse_counting_calls("(" * 10_000)
+    assert isinstance(outcome, FormulaError)
+    assert outcome.position == 50
+    assert calls["_scan"] == 51
