@@ -72,7 +72,8 @@ class DeflatedSharpe:
     is the DSR (the chance the true Sharpe exceeds the benchmark) and ``p_value`` is
     ``1 - probability``. ``deflated`` is False when fewer than 2 earlier Sharpes
     (``attempts.sharpes``) were recorded: then there is no spread across tries, the
-    benchmark is 0, and ``reason`` says so. Every number but ``trials`` is ``nan`` when the in-sample Sharpe is undefined.
+    benchmark is 0, and ``reason`` says so. Every number but ``trials`` is ``nan`` when
+    the in-sample Sharpe is undefined.
     """
 
     trials: int
