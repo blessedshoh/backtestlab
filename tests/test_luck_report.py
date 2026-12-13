@@ -8,6 +8,7 @@ import pytest
 
 from backtestlab import Attempts, BacktestSettings, bundled_history, luck_report
 from backtestlab.luck.report import LuckReport
+from backtestlab.luck.verdict import verdict
 
 TENORS = ("2 Yr", "5 Yr", "10 Yr")
 
@@ -16,6 +17,60 @@ def settings(formula: str, split: date) -> BacktestSettings:
     return BacktestSettings(
         formula=formula, tenors=TENORS, hedge="parallel", cost_bp=0.5, split=split
     )
+
+
+SPLIT = date(2010, 1, 1)
+
+
+@pytest.fixture(scope="module")
+def positive() -> LuckReport:
+    """Return the report of a formula with a positive in-sample Sharpe (about 0.29)."""
+    return luck_report(
+        bundled_history(),
+        settings("-delta(yield, 250)", SPLIT),
+        Attempts(3, (0.4, -0.1, 0.2)),
+        n_bootstrap=200,
+        n_random=200,
+    )
+
+
+def test_positive_in_sample_reaches_the_checks(positive: LuckReport) -> None:
+    assert positive.metrics.in_sample.sharpe > 0.0
+    assert positive.metrics.in_sample.sharpe == pytest.approx(0.294, abs=0.01)
+    assert positive.verdict.label != "no in-sample edge"
+
+
+def test_verdict_is_fed_the_out_of_sample_numbers(positive: LuckReport) -> None:
+    """luck_report's verdict is verdict() of the report's own fields, out-of-sample ones."""
+    expected = verdict(
+        positive.metrics.in_sample.sharpe,
+        positive.metrics.out_of_sample.sharpe,
+        positive.random.share_out_of_sample,
+        positive.deflated,
+    )
+    assert positive.verdict == expected
+    # Feeding in-sample numbers instead would be a different verdict: the wiring matters.
+    swapped = verdict(
+        positive.metrics.in_sample.sharpe,
+        positive.metrics.in_sample.sharpe,
+        positive.random.share_in_sample,
+        positive.deflated,
+    )
+    assert swapped != expected
+
+
+@pytest.mark.parametrize("which", ["report", "positive"])
+def test_bootstrap_bands_sit_on_their_side_of_the_split(
+    which: str, request: pytest.FixtureRequest
+) -> None:
+    """Bootstrap periods are (in-sample, out-of-sample, full): band days before, after, both."""
+    luck = cast("LuckReport", request.getfixturevalue(which))
+    in_sample, out_of_sample, full = (b.band_days for b in luck.bootstrap)
+    assert in_sample
+    assert out_of_sample
+    assert all(day < SPLIT for day in in_sample)
+    assert all(day >= SPLIT for day in out_of_sample)
+    assert full[0] < SPLIT <= full[-1]
 
 
 @pytest.fixture(scope="module")
