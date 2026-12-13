@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from backtestlab.backtest import BacktestResult, BacktestSettings
-from backtestlab.metrics import metrics, split_metrics
+from backtestlab.metrics import live_start, metrics, pnl_stats, split_metrics
 
 SETTINGS = BacktestSettings(
     formula="1",
@@ -31,7 +31,7 @@ def _result(
     days = tuple(start + timedelta(days=i) for i in range(n))
     zeros = [0.0] * (n - 1) + [math.nan]
     carry, rates, funding, costs = parts or (zeros, zeros, zeros, zeros)
-    positions = np.array(held if held is not None else [[0.0, 0.0]] * n)
+    positions = np.array(held if held is not None else [[1.0, 0.0]] * n)
     return BacktestResult(
         days=days,
         positions=positions,
@@ -104,9 +104,10 @@ def test_split_boundaries_and_years() -> None:
 def test_turnover_and_average_exposure_on_a_hand_made_book() -> None:
     held = [[0.0, 0.0], [1000.0, 0.0], [1000.0, -500.0], [-1000.0, -500.0], [9.0, 9.0]]
     m = metrics(_result([0.0, 0.0, 0.0, 0.0, math.nan], held=held), None, None)
-    # Sum |change|: 0, 1000, 500, 2000 over 4 days; x 252 / 10,000.
-    assert m.turnover == pytest.approx(3500.0 / 4 * 252 / 10_000)
-    assert m.avg_abs_dv01 == pytest.approx((750.0, 250.0))
+    # Row 0 is warm-up (nothing held), so the window is rows 1-3 (row 3 is the last finite
+    # P/L). Sum |change|: 1000, 500, 2000 over 3 days; x 252 / 10,000.
+    assert m.turnover == pytest.approx(3500.0 / 3 * 252 / 10_000)
+    assert m.avg_abs_dv01 == pytest.approx((1000.0, 1000.0 / 3))
 
 
 def test_parts_are_totals_in_order() -> None:
@@ -136,3 +137,44 @@ def test_drawdown_after_a_flat_warm_up_lasts_one_day() -> None:
     m = metrics(_result([0.0, 0.0, 0.0, 0.0, -1.0, math.nan]), None, None)
     assert m.max_drawdown == pytest.approx(1.0)
     assert m.max_drawdown_days == 1
+
+
+def test_live_start_skips_warm_up() -> None:
+    held = np.array([[0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 5.0], [1.0, 0.0]])
+    assert live_start(held) == 3
+    assert live_start(np.zeros((4, 2))) is None
+
+
+def _warm_up_book(pnl: list[float]) -> BacktestResult:
+    held = [[0.0, 0.0]] * 3 + [[1.0, 0.0]] * (len(pnl) - 3)
+    return _result(pnl, held=held)
+
+
+def test_metrics_ignore_warm_up() -> None:
+    m = metrics(_warm_up_book([0.0, 0.0, 0.0, 1.0, -1.0, 2.0, math.nan]), None, None)
+    live = np.array([1.0, -1.0, 2.0])
+    expected = math.sqrt(252) * live.mean() / live.std(ddof=1)
+    assert m.sharpe == pytest.approx(expected)
+    assert m.annual_pnl == pytest.approx(live.mean() * 252)
+
+
+def test_flat_days_after_going_live_count() -> None:
+    held = [[0.0, 0.0]] * 3 + [[1.0, 0.0], [0.0, 0.0], [1.0, 0.0], [9.0, 9.0]]
+    result = _result([0.0, 0.0, 0.0, 1.0, 0.0, 2.0, math.nan], held=held)
+    live = np.array([1.0, 0.0, 2.0])
+    expected = math.sqrt(252) * live.mean() / live.std(ddof=1)
+    assert metrics(result, None, None).sharpe == pytest.approx(expected)
+
+
+def test_pnl_stats_constant_series_has_no_sharpe() -> None:
+    stats = pnl_stats(np.array([1.0, 1.0, 1.0]))
+    assert math.isnan(stats.sharpe)
+    assert stats.annual_pnl == pytest.approx(252.0)
+    assert stats.max_drawdown == 0.0
+
+
+def test_never_live_metrics_are_undefined() -> None:
+    held = [[0.0, 0.0]] * 4
+    m = metrics(_result([1.0, 2.0, 3.0, math.nan], held=held), None, None)
+    assert math.isnan(m.sharpe)
+    assert math.isnan(m.annual_pnl)

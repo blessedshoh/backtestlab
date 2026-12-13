@@ -1,7 +1,11 @@
 r"""Performance numbers for a backtest, over any window of days.
 
-Only days with a finite P/L count (the last stored day has none). Daily figures are
-annualised with 252 trading days.
+Only days with a finite P/L count (the last stored day has none), and only from the first
+live day on: the first day with any non-zero held position. Earlier days are warm-up (a
+formula such as ``ts_mean(yield, 2520)`` holds nothing until its window fills), and their
+zero P/L would pull the mean and volatility toward zero without being a trading result.
+Flat days after going live still count, since staying flat is then the strategy's choice.
+Daily figures are annualised with 252 trading days.
 
 References
 ----------
@@ -60,6 +64,57 @@ class SplitMetrics:
     full: Metrics
 
 
+@dataclass(frozen=True, slots=True)
+class PnlStats:
+    """Annualised P/L, Sharpe and maximum drawdown of one daily P/L series.
+
+    ``sharpe`` is ``nan`` with fewer than 2 days or zero volatility; ``annual_pnl`` is
+    ``nan`` only for an empty series.
+    """
+
+    annual_pnl: float
+    sharpe: float
+    max_drawdown: float
+
+
+def live_start(positions: Array) -> int | None:
+    """Return the first row of ``positions`` with any non-zero entry, or ``None``.
+
+    Rows before it are warm-up days: the strategy holds nothing yet.
+    """
+    live = np.flatnonzero((positions != 0.0).any(axis=1))
+    return int(live[0]) if live.size else None
+
+
+def pnl_stats(pnl: Array) -> PnlStats:
+    r"""Return the statistics of a 1-D array of finite daily P/L.
+
+    .. math::
+        \text{annual\_pnl} = 252\,\bar p, \quad
+        \text{sharpe} = \sqrt{252}\,\bar p / s, \quad
+        s^2 = \tfrac{1}{n-1}\sum (p_d-\bar p)^2
+
+    The Sharpe is ``nan`` when :math:`n < 2` or :math:`s = 0`. Drawdown is the largest fall
+    of the cumulative P/L :math:`C_k` from a peak to a later trough, with :math:`C_{-1} = 0`.
+    Every Sharpe in the package comes from this function. See Sharpe [1] and Magdon-Ismail
+    and Atiya [2].
+
+    References
+    ----------
+    .. [1] Sharpe (1994), *Journal of Portfolio Management* 21(1), 49-58.
+    .. [2] Magdon-Ismail and Atiya (2004), *Risk* 17(10), 99-102.
+    """
+    n = len(pnl)
+    mean = float(pnl.mean()) if n else math.nan
+    sd = float(pnl.std(ddof=1)) if n > 1 else math.nan
+    sharpe = mean * math.sqrt(TRADING_DAYS) / sd if sd > 0.0 else math.nan
+    return PnlStats(
+        annual_pnl=mean * TRADING_DAYS,
+        sharpe=sharpe,
+        max_drawdown=_drawdown(pnl)[0],
+    )
+
+
 def _drawdown(pnl: Array) -> tuple[float, int]:
     """Largest peak-to-trough fall of the cumulative P/L (with a leading 0) and its days.
 
@@ -84,7 +139,11 @@ def _by_year(days: tuple[date, ...], pnl: Array) -> tuple[tuple[int, float], ...
 
 
 def metrics(result: BacktestResult, start: date | None, end: date | None) -> Metrics:
-    r"""Return the statistics of the days with ``start <= day < end`` (``None`` is open).
+    r"""Return the statistics of the live days with ``start <= day < end`` (``None`` is open).
+
+    Days before the first live day (see :func:`live_start`) are excluded, so a long warm-up
+    does not dilute the result; a book that is never live has no usable day and every
+    statistic is ``nan``.
 
     With :math:`p_d` the daily P/L over the :math:`n` finite days of the window and
     :math:`\bar p` their mean:
@@ -108,16 +167,17 @@ def metrics(result: BacktestResult, start: date | None, end: date | None) -> Met
     held = result.positions
     change = np.abs(np.diff(held, axis=0, prepend=np.zeros((1, held.shape[1]))))
     inside = np.isfinite(result.pnl)
+    first = live_start(held)
+    inside[: len(inside) if first is None else first] = False
     for i, day in enumerate(result.days):
         if (start is not None and day < start) or (end is not None and day >= end):
             inside[i] = False
     pnl = result.pnl[inside]
     n = len(pnl)
-    mean = float(pnl.mean()) if n else math.nan
+    stats = pnl_stats(pnl)
     sd = float(pnl.std(ddof=1)) if n > 1 else math.nan
     vol = sd * math.sqrt(TRADING_DAYS) if sd > 0.0 else math.nan
-    sharpe = mean * math.sqrt(TRADING_DAYS) / sd if sd > 0.0 else math.nan
-    drawdown, drawdown_days = _drawdown(pnl)
+    _, drawdown_days = _drawdown(pnl)
     turnover = (
         float(change[inside].sum(axis=1).mean()) * TRADING_DAYS / BOOK_DV01 if n else math.nan
     )
@@ -129,10 +189,10 @@ def metrics(result: BacktestResult, start: date | None, end: date | None) -> Met
     days = tuple(d for d, keep in zip(result.days, inside, strict=True) if keep)
     parts = tuple((name, float(getattr(result, name)[inside].sum())) for name in _PARTS)
     return Metrics(
-        annual_pnl=mean * TRADING_DAYS if n else math.nan,
+        annual_pnl=stats.annual_pnl,
         annual_vol=vol,
-        sharpe=sharpe,
-        max_drawdown=drawdown,
+        sharpe=stats.sharpe,
+        max_drawdown=stats.max_drawdown,
         max_drawdown_days=drawdown_days,
         turnover=turnover,
         avg_abs_dv01=avg_abs,
