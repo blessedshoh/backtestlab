@@ -30,6 +30,9 @@ NAMES = (
     "split_metrics",
     "Metrics",
     "SplitMetrics",
+    "luck_report",
+    "LuckReport",
+    "Attempts",
 )
 
 
