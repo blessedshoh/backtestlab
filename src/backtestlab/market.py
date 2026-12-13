@@ -168,6 +168,16 @@ def par_instrument(tenor: Tenor, issue: date, rate: float) -> Bond:
     the 27th is in a leap year, and about one day high in a common year for notes
     maturing in a leap year (2025-02-27 -> 28: 2.1 and 2.3 days of accrual for the 3 Yr
     and 7 Yr, against about 1). One row a year, for some tenors.
+    The same cycle switch happens on every 27 -> 28 row, not only in February. The note
+    held from day t is issued on t; the pillar notes that define the next curve are issued
+    on t + 1. A note issued on the 28th or later pays on the month-end cycle with a long
+    first coupon, so on a 27 -> 28 row the held note's cash-flow timing differs from
+    that of the notes defining the next curve, and ``carry_roll`` (so ``total``) picks up
+    a small convention effect: in some months it is visibly low, for example in some
+    Augusts. It is under one day of accrual, on at most one row a year. This is a
+    documented convention, not a fix: par yields do not say which coupon cycle they
+    assume, and the cycle changes between consecutive issue days, so removing the
+    effect would need a different curve model.
 
     Raises
     ------
