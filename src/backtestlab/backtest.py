@@ -32,23 +32,26 @@ from backtestlab.universe import UNIVERSE, select
 Array = NDArray[np.float64]
 
 BOOK_DV01 = 10_000.0
+_DELAYS = (0, 1)
 
 
 @dataclass(frozen=True, slots=True)
 class BacktestSettings:
-    """What to run: the formula, the maturities, the hedge, the costs and the split.
+    """What to run: the formula, the maturities, the hedge, the costs, the split and the delay.
 
-    ``cost_bp`` is the cost in basis points of price per unit of DV01 traded (so $ per
-    $-DV01 changed); ``delay`` is the days between reading the formula and holding the
-    position; ``split`` is the first out-of-sample day for ``split_metrics``.
+    ``cost_bp`` is a cost in basis points of yield: changing the DV01 held by ``h``
+    dollars per bp costs ``cost_bp * h`` dollars. ``split`` is the first
+    out-of-sample day for ``split_metrics``; ``delay`` is the days between reading the
+    formula and holding the position, 1 by default (0 trades at the close the formula
+    reads, which no one can).
     """
 
     formula: str
     tenors: tuple[str, ...]
     hedge: HedgeMode
     cost_bp: float
-    delay: Literal[0, 1]
     split: date
+    delay: Literal[0, 1] = 1
 
     def __post_init__(self) -> None:
         """Reject settings that cannot run, naming the value."""
@@ -58,8 +61,9 @@ class BacktestSettings:
         if not math.isfinite(self.cost_bp) or self.cost_bp < 0.0:
             msg = f"cost_bp must be a finite number of at least 0; got {self.cost_bp}"
             raise ValueError(msg)
-        if self.delay not in get_args(Literal[0, 1]):
-            msg = f"delay must be 0 or 1; got {self.delay!r}"
+        delay: object = self.delay  # the annotation is not enforced at run time
+        if type(delay) is not int or delay not in _DELAYS:
+            msg = f"delay must be the integer 0 or 1; got {delay!r} ({type(delay).__name__})"
             raise ValueError(msg)
         if self.hedge not in get_args(HedgeMode):
             msg = f"hedge must be one of {get_args(HedgeMode)}; got {self.hedge!r}"
@@ -116,8 +120,9 @@ def run(market: MarketHistory, settings: BacktestSettings) -> BacktestResult:
     (``build_history``), so that is only a day before its first 3 Mo yield. Costs depend
     on the held positions only. The roll is not charged.
     The target is the formula, evaluated on the selected maturities, hedged (``parallel_slope``
-    on trailing 250-day factors), then sized to a $10,000 per bp book (Fabozzi [1]; delay and
-    costs after Grinold and Kahn [2]).
+    on trailing 250-day factors), then sized to a $10,000 per bp book; the parts are
+    ``pnl_parts`` of the held positions (Fabozzi [1]; delay and costs after Grinold and
+    Kahn [2]).
 
     Raises
     ------
@@ -142,6 +147,58 @@ def run(market: MarketHistory, settings: BacktestSettings) -> BacktestResult:
     target = size(hedge(raw, settings.hedge, factors, labels), BOOK_DV01)
     held = _shift(target, settings.delay)
 
+    pnl, carry_part, rates_part, funding_part, cost_part = pnl_parts(
+        held, market, columns, settings.cost_bp
+    )
+    return BacktestResult(
+        days=market.days,
+        positions=held,
+        pnl=pnl,
+        carry_roll=carry_part,
+        rates=rates_part,
+        funding=funding_part,
+        costs=cost_part,
+        settings=settings,
+    )
+
+
+def pnl_parts(
+    held: Array, market: MarketHistory, columns: tuple[int, ...], cost_bp: float
+) -> tuple[Array, Array, Array, Array, Array]:
+    r"""Return the daily dollar ``(pnl, carry_roll, rates, funding, costs)`` of held DV01s.
+
+    ``held`` is ``D x len(columns)``: :math:`h_{d,i}`, the DV01 in $ per bp held over r(d)
+    in universe column ``columns[i]``. With :math:`n_{d,i} = h_{d,i} / \mathrm{dv01}_{d,i}`
+    the notional it implies:
+
+    .. math::
+        \mathrm{part}_d = \sum_i n_{d,i}\,\mathrm{part}_{d,i}, \quad
+        \mathrm{funding}_d = f_d \sum_i n_{d,i}, \quad
+        \mathrm{costs}_d = c \sum_i |h_{d,i} - h_{d-1,i}|
+
+    for ``part`` in carry_roll and rates, with :math:`c` = ``cost_bp`` (bp of yield, so $
+    per $-per-bp traded), :math:`h_{-1} = 0` and ``pnl = carry_roll + rates - funding -
+    costs``. A held cell counts only on a day when its ``total``, ``carry_roll``,
+    ``rates`` and ``dv01`` are finite (and ``dv01`` is positive) and the day's funding is
+    finite; otherwise it adds 0 to every part. Costs depend on the held positions only.
+    The last day of every part is ``nan`` (tomorrow is unknown). This is ``run`` without
+    the formula: a new path of positions is priced without evaluating anything (Fabozzi
+    [1]; costs after Grinold and Kahn [2]).
+
+    Raises
+    ------
+    ValueError
+        If ``held`` is not ``D x len(columns)``; the message names both shapes.
+
+    References
+    ----------
+    .. [1] Fabozzi, *Fixed Income Mathematics*, 4th ed., ch. 4.
+    .. [2] Grinold and Kahn, *Active Portfolio Management*, 2nd ed., ch. 16.
+    """
+    expected = (len(market.days), len(columns))
+    if held.shape != expected:
+        msg = f"held has shape {held.shape}, expected {expected} (days x selected columns)"
+        raise ValueError(msg)
     cols = list(columns)
     carry_roll, rates, dv01 = (
         market.carry_roll[:, cols],
@@ -163,18 +220,10 @@ def run(market: MarketHistory, settings: BacktestSettings) -> BacktestResult:
     rates_part = (notional * np.where(usable, rates, 0.0)).sum(axis=1)
     funding_part = notional.sum(axis=1) * np.where(np.isfinite(funding_rate), funding_rate, 0.0)
     change = np.abs(np.diff(held, axis=0, prepend=np.zeros((1, held.shape[1]))))
-    cost_part = settings.cost_bp * change.sum(axis=1)
+    cost_part = cost_bp * change.sum(axis=1)
 
     pnl = carry_part + rates_part - funding_part - cost_part
-    for series in (pnl, carry_part, rates_part, funding_part, cost_part):
+    parts = (pnl, carry_part, rates_part, funding_part, cost_part)
+    for series in parts:
         series[-1] = math.nan
-    return BacktestResult(
-        days=market.days,
-        positions=held,
-        pnl=pnl,
-        carry_roll=carry_part,
-        rates=rates_part,
-        funding=funding_part,
-        costs=cost_part,
-        settings=settings,
-    )
+    return parts

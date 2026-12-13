@@ -6,8 +6,9 @@ each operator's ``words`` template. A new field or operator is one entry here.
 
 References
 ----------
-.. [1] WorldQuant, *Alpha expression language* ("BRAIN" operators such as ``ts_mean``,
-   ``ts_zscore``, ``rank``): the naming and the time-series versus cross-sectional split.
+.. [1] Kakushadze, Z. (2016), "101 Formulaic Alphas", *Wilmott* 2016(84): formula
+   signals built from time-series operators (``ts_rank``, ``delta``, ``delay``, ...) and
+   cross-sectional ones (``rank``): the naming and the split followed here.
 """
 
 from dataclasses import dataclass

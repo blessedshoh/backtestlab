@@ -65,7 +65,7 @@ include = ["src/backtestlab", "tests", "scripts", "README.md", "LICENSE", "CLAUD
 # stubs use PEP 695 `type` statements, which mypy will not parse below 3.12. Nothing in
 # this package's own source uses 3.12+ syntax, so the runtime floor is unaffected.
 python_version = "3.12"
-files = ["src", "tests"]
+files = ["src", "tests", "scripts"]
 strict = true
 warn_unreachable = true
 disallow_any_explicit = true

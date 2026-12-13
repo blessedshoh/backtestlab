@@ -126,9 +126,10 @@ def test_sloped_unchanged_curve_rolls_down_evenly_through_month_ends() -> None:
       is the plain accrual, 1, within the band.
 
     The first fix's spike is 3 extra days of roll-down and its trough minus one: it fails
-    here in every month, e.g. January 2012, 2 Yr: 5.45 days of accrual on 27 -> 28 and
-    0.99 on 28 -> 31 against 2.11 on an ordinary day (the band is 0.08 at 2 Yr, 0.27 at
-    5 Yr, 1.0 at 10 Yr).
+    here in every month but February 2012 (where the 28th is one day from the month end
+    and the 27th's band is a day wider), e.g. January 2012, 2 Yr: 5.45 days of accrual
+    on 27 -> 28 and 0.99 on 28 -> 31 against 2.11 on an ordinary day (the band is 0.08 at
+    2 Yr, 0.27 at 5 Yr, 1.0 at 10 Yr).
     """
     yields = {TENORS[label]: y for label, y in SLOPED.items()}
     curves: dict[date, DiscountCurve] = {}

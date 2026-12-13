@@ -17,10 +17,9 @@ from datetime import date
 import numpy as np
 from numpy.typing import NDArray
 
-from backtestlab.backtest import BacktestResult
+from backtestlab.backtest import BOOK_DV01, BacktestResult
 
 TRADING_DAYS = 252
-BOOK_DV01 = 10_000.0
 _PARTS = ("carry_roll", "rates", "funding", "costs")
 
 Array = NDArray[np.float64]

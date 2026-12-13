@@ -128,6 +128,10 @@ def test_settings_validation_names_the_value() -> None:
         _settings("1", cost_bp=math.nan)
     with pytest.raises(ValueError, match=r"delay.*2"):
         _raw(delay=2)
+    with pytest.raises(ValueError, match=r"delay.*True.*bool"):
+        _raw(delay=True)
+    with pytest.raises(ValueError, match=r"delay.*1\.0.*float"):
+        _raw(delay=1.0)
     with pytest.raises(ValueError, match="tenors"):
         _raw(tenors=())
     with pytest.raises(ValueError, match="4 Yr"):

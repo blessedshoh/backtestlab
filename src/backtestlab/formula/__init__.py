@@ -1,4 +1,4 @@
-"""The formula language: its fields and operators, its syntax tree, and its parser."""
+"""The formula language: its fields and operators, its syntax tree, its parser and its words."""
 
 from backtestlab.formula.language import FIELDS, OPERATORS, Field, Operator
 from backtestlab.formula.parser import FormulaError, parse
@@ -14,6 +14,7 @@ from backtestlab.formula.tree import (
     numbers,
     to_text,
 )
+from backtestlab.formula.words import in_words
 
 __all__ = [
     "FIELDS",
@@ -28,6 +29,7 @@ __all__ = [
     "Number",
     "Operator",
     "Ref",
+    "in_words",
     "node_count",
     "numbers",
     "parse",

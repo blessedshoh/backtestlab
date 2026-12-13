@@ -1,17 +1,19 @@
 """Turn a formula tree into a days x maturities array of raw positions.
 
 The tree is walked recursively; every node yields a ``D x M`` float64 array (``M`` selected
-columns). Row *t* only reads data known on day *t*: yields up to *t*, and ``total`` up to
-row *t-1* (``total[t]`` is r(t), the return to the close of *t+1*). Arithmetic runs in a
-local ``numpy.errstate`` and every non-finite result becomes ``nan``, so a flat cell is
-``nan`` and never ``inf``. The text of a formula is never evaluated, only this tree.
+columns). Row *t* only reads data known on day *t*: yields up to *t*, and ``total`` and
+``funding`` up to row *t-1* (``total[t]`` is r(t), the return to the close of *t+1*).
+Arithmetic runs in a local ``numpy.errstate`` and every non-finite result becomes ``nan``,
+so a flat cell is ``nan`` and never ``inf``. The text of a formula is never evaluated,
+only this tree.
 
 References
 ----------
-.. [1] WorldQuant, *Alpha expression language*: ``ts_*`` operators look back along one
-   series, cross operators (``rank``, ``zscore``, ``demean``) act across the instruments.
-.. [2] Hyndman, R. J. and Fan, Y. (1996), "Sample Quantiles in Statistical Packages",
-   *The American Statistician* 50(4), 361-365: ranks with ties given their average.
+.. [1] Kakushadze, Z. (2016), "101 Formulaic Alphas", *Wilmott* 2016(84):
+   time-series operators (``ts_*``) look back along one series, cross-sectional ones
+   (``rank``, ``zscore``, ``demean``) act across the instruments on one day.
+.. [2] Kendall, M. G. and Gibbons, J. D., *Rank Correlation Methods*, 5th ed., Edward
+   Arnold, 1990: tied values share the average of the ranks they span (mid-ranks).
 """
 
 from __future__ import annotations
@@ -37,8 +39,8 @@ _BROADCAST = {"y3m": 0, "y2": 3, "y5": 5, "y10": 7}
 _FACTORS = {"level": 0, "slope": 1, "curvature": 2}
 _CHUNK_CELLS = 100_000
 _MIN_POINTS = 2
-_VARIANCE_FLOOR = 1e-4  # tau: a block-sum variance below tau * S2 is recomputed exactly
-_MEAN_CANCELLATION = 1e4  # a block-sum mean this much smaller than |S1 / w| is recomputed
+_VARIANCE_FLOOR = 1e-4  # tau: a block-sum variance below tau * scale2 is recomputed exactly
+_MEAN_CANCELLATION = 1e4  # a block-sum mean this much smaller than scale1 / w is recomputed
 _DIRECT_WINDOW = 32  # up to here the windows are computed directly (exactly, and cheaply)
 _TIME_OPERATORS = frozenset(
     {"delay", "delta", "ts_mean", "ts_std", "ts_zscore", "ts_rank", "ts_sum"}
@@ -141,7 +143,8 @@ class _Moments:
     ``s1`` and ``s2`` are the sums of :math:`x-c` and :math:`(x-c)^2`; ``scale1`` is the sum of
     the absolute values of the terms of ``s1`` and ``scale2`` bounds those of
     :math:`S_2 - S_1^2/w`. A rounding error in ``s1`` is at most about ``gamma * scale1`` and
-    in the variance numerator about ``2 * gamma * scale2``, with ``gamma = 2 w eps``.
+    in the variance numerator about ``3 * gamma * scale2``, with ``gamma = 2 w eps`` (it
+    grows with the window).
     """
 
     s1: Array
@@ -284,12 +287,16 @@ def _moment_operator(name: str, x: Array, window: int) -> Array:
     Conditioning. Let :math:`E_1` be the sum of the absolute values of the terms that make
     :math:`S_1` (prefix, suffix and the re-centring :math:`nd`) and :math:`E_2` that of the
     terms of :math:`N = S_2 - S_1^2/w` (including :math:`E_1^2/w`). The rounding error of the
-    cumulative sums is at most :math:`\gamma E` with :math:`\gamma = 2 w \epsilon` (about
-    :math:`10^{-12}` at :math:`w = 2520`), so :math:`N` is wrong by at most :math:`2\gamma E_2`.
+    cumulative sums is at most :math:`\gamma E` with :math:`\gamma = 2 w \epsilon`
+    (:math:`\epsilon = 2^{-52}`), which grows with the window (:math:`1.1 \times 10^{-12}`
+    at :math:`w = 2520`), so :math:`N` is wrong by
+    at most about :math:`3\gamma E_2` (:math:`\gamma E_2` from :math:`S_2`, :math:`2\gamma E_2`
+    from :math:`S_1^2/w`).
     :math:`E_1, E_2` are sums of magnitudes, accurate to a relative :math:`\gamma` however
     much the signed sums cancel, so they can be trusted where :math:`S_1` and :math:`N` cannot.
     A cell with measured :math:`N \ge \tau E_2` (:math:`\tau = 10^{-4}`) has a true
-    :math:`N` within :math:`2\gamma/\tau \le 10^{-8}` of it, relatively; a cell below that, or
+    :math:`N` within :math:`3\gamma/\tau \le 3.4 \times 10^{-8}` of it, relatively; a cell
+    below that, or
     with a negative :math:`N`, is suspect. For the mean and sum the absolute error is at most
     :math:`\gamma E_1/w`, so a cell with :math:`E_1/w > 10^4 |\mathrm{mean}|` is suspect
     (a measured mean off by that error still exceeds the limit, so no such cell passes).
@@ -485,8 +492,9 @@ def evaluate(tree: Node, market: MarketHistory, columns: tuple[int, ...]) -> Arr
 
     References
     ----------
-    .. [1] WorldQuant, *Alpha expression language*: time-series and cross-sectional operators.
-    .. [2] Hyndman and Fan (1996), *The American Statistician* 50(4): ranks with ties.
+    .. [1] Kakushadze (2016), "101 Formulaic Alphas", *Wilmott* 84: time-series and
+       cross-sectional operators.
+    .. [2] Kendall and Gibbons, *Rank Correlation Methods*, 5th ed.: mid-ranks.
     """
     _check_columns(columns)
     names = _references(tree)

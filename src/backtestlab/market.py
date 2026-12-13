@@ -150,7 +150,24 @@ def par_instrument(tenor: Tenor, issue: date, rate: float) -> Bond:
     end-of-month rule taken from :math:`M`) calls e.g. 2024-02-29 to 2024-08-30 a
     regular period and would pay a full :math:`c/2`; its notional period is set to the
     month-end half-year around it instead. The maturity stays exact so the curve's
-    pillars, one per tenor, move one calendar day a day.
+    pillars, one per tenor, move one calendar day a day, except where ``maturity_from``
+    clamps to the end of a shorter month. For a note (whole years) that is only February:
+    from Feb 28 to Feb 29 of a leap year a pillar maturing in a common year does not move
+    (both days mature on Feb 28), and from Feb 28 to Mar 1 of a common year one maturing
+    in a leap year moves two days (over Feb 29). A bill (3 or 6 months) meets the same
+    clamping whenever its issue month and maturity month differ in length: its pillar
+    stands still at the end of a month longer than the maturity's (3 Mo, 2025-11-29 ->
+    11-30: both mature on 2026-02-28) and steps several days at the end of a shorter one
+    (3 Mo, 2025-02-28 -> 03-01: 05-28 -> 06-01).
+
+    Leap years in the carry (accepted, R25). Each half-year pays :math:`c/2` however
+    many days it has, so two notes with the same number of coupons whose lives hold a
+    different number of Feb 29s pay a different coupon per day. On Feb 27 -> 28 the note
+    held (issued on the 27th) and tomorrow's pillar note (issued on the 28th, on the
+    month-end cycle) differ so: the row's carry is about one day of accrual low when
+    the 27th is in a leap year, and about one day high in a common year for notes
+    maturing in a leap year (2025-02-27 -> 28: 2.1 and 2.3 days of accrual for the 3 Yr
+    and 7 Yr, against about 1). One row a year, for some tenors.
 
     Raises
     ------

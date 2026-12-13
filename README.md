@@ -70,19 +70,38 @@ Walkthroughs 04 and 05 (the luck tests) will follow in stage 2.
 ## Run it
 
 Installing the dependency groups needs pip 25.1 or later; a new virtual environment often
-comes with an older pip, so upgrade it first.
+comes with an older pip, so upgrade it first. On Windows, clone into a short folder (such as
+`C:\code`): some files inside the virtual environment have long paths, and Windows refuses
+paths over 260 characters unless long paths are enabled.
 
 ```
 python -m venv .venv
-.venv\Scripts\activate              Windows
-source .venv/bin/activate           macOS and Linux
+```
+
+Activate it. On Windows (PowerShell):
+
+```
+.venv\Scripts\Activate.ps1
+```
+
+On macOS and Linux:
+
+```
+source .venv/bin/activate
+```
+
+Then install, and check:
+
+```
 python -m pip install --upgrade pip
 python -m pip install -e . --group dev --group walkthroughs
 ```
 
 ```
-python -m pytest                    the library's tests
-python -m pytest -m walkthroughs    run every notebook from top to bottom
+# the library's tests
+python -m pytest
+# run every notebook from top to bottom
+python -m pytest -m walkthroughs
 python -m mypy
 python -m ruff check .
 ```
@@ -90,8 +109,10 @@ python -m ruff check .
 The exercises are not part of a plain `pytest`. After filling one in:
 
 ```
-python -m pytest exercises/test_returns.py -m "not edge"    the core first
-python -m pytest exercises/test_returns.py                  then the edge cases
+# the core first
+python -m pytest exercises/test_returns.py -m "not edge"
+# then the edge cases
+python -m pytest exercises/test_returns.py
 ```
 
 To rebuild or top up the history (downloads the Treasury's yearly files):
@@ -107,8 +128,9 @@ python scripts/build_history.py
 - Row *d* of the history is the return from the close of day *d* to the close of day *d+1*.
   With delay *k*, the position from day *t*'s formula earns the return of row *t+k*. Delay 1
   is the default; delay 0 is lookahead and exists only to show it.
-- The book is $10,000 of DV01 per basis point. Costs are charged on every change in position;
-  the daily roll of the constant-maturity bonds is not.
+- The book is $10,000 of DV01 per basis point. Costs are charged on every change in position,
+  in basis points of yield: changing the DV01 held by *h* dollars per bp costs `cost_bp` times
+  *h* dollars. The daily roll of the constant-maturity bonds is not charged.
 
 Treasury par yields are public-domain data from the U.S. Department of the Treasury.
 
