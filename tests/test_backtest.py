@@ -11,10 +11,11 @@ from typing import Literal, Protocol, cast
 
 import numpy as np
 import pytest
+from bondlab.data.treasury import TreasuryDay
 
 from backtestlab.backtest import BacktestResult, BacktestSettings
 from backtestlab.hedge import HedgeMode
-from backtestlab.market import MarketHistory
+from backtestlab.market import MarketHistory, build_history
 from backtestlab.metrics import metrics
 from backtestlab.storage import bundled_history
 from backtestlab.universe import UNIVERSE
@@ -165,6 +166,11 @@ def test_non_finite_cells_contribute_zero_to_every_part(
 def test_missing_funding_day_contributes_zero(
     impl: BacktestImpl, small_market: MarketHistory
 ) -> None:
+    """A day whose funding is ``nan`` adds 0 to every part.
+
+    The stored history carries the last 3 Mo yield forward (``build_history``), so this
+    happens only before the first 3 Mo yield of the history.
+    """
     funding = small_market.funding.copy()
     funding[1] = math.nan
     broken = dataclasses.replace(small_market, funding=funding)
@@ -173,6 +179,31 @@ def test_missing_funding_day_contributes_zero(
     assert result.carry_roll[1] == 0.0
     assert result.funding[1] == 0.0
     assert np.isfinite(result.pnl[:5]).all()
+
+
+@pytest.mark.edge
+def test_day_without_a_three_month_yield_keeps_its_pnl(
+    impl: BacktestImpl, small_days: tuple[TreasuryDay, ...]
+) -> None:
+    """Day 2 publishes no 3 Mo yield: the book still earns its bond return that day.
+
+    Its cash leg is day 1's 3 Mo yield over day 2's one-day gap (2026-12-09 -> 12-10).
+    """
+    three_month = next(t for t in UNIVERSE if t.label == "3 Mo")
+    days = tuple(
+        TreasuryDay(day=d.day, yields={t: y for t, y in d.yields.items() if t != three_month})
+        if i == 2
+        else d
+        for i, d in enumerate(small_days)
+    )
+    market = build_history(days)
+    result = impl.run(market, _settings("1", delay=0))
+    funding = small_days[1].yields[three_month] / 365
+    notional = 10_000.0 / market.dv01[2, 7]
+    expected = notional * (market.carry_roll[2, 7] + market.rates[2, 7] - funding)
+    assert result.pnl[2] == pytest.approx(expected, rel=1e-12)
+    assert result.funding[2] == pytest.approx(notional * funding, rel=1e-12)
+    assert abs(expected) > 0.0
 
 
 def test_every_array_is_finite_but_the_last_day(

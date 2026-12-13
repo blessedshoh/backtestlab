@@ -112,7 +112,9 @@ def run(market: MarketHistory, settings: BacktestSettings) -> BacktestResult:
     and ``pnl = carry_roll + rates - funding - costs``. A held cell counts only on a day
     when its ``total``, ``carry_roll``, ``rates`` and ``dv01`` are finite (and ``dv01`` is
     positive); otherwise it adds 0 to every part. A day with no ``funding`` adds 0 for
-    every cell. Costs depend on the held positions only. The roll is not charged.
+    every cell; the stored history carries the last 3 Mo yield forward
+    (``build_history``), so that is only a day before its first 3 Mo yield. Costs depend
+    on the held positions only. The roll is not charged.
     The target is the formula, evaluated on the selected maturities, hedged (``parallel_slope``
     on trailing 250-day factors), then sized to a $10,000 per bp book (Fabozzi [1]; delay and
     costs after Grinold and Kahn [2]).

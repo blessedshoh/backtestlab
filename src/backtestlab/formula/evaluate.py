@@ -107,7 +107,7 @@ def _field(name: str, ctx: _Context) -> Array:
         out = market.yields[:, cols].copy()
     elif name == "returns":
         out = np.full(shape, np.nan)
-        out[1:] = _PERCENT * market.total[:-1, cols]
+        out[1:] = _PERCENT * (market.total[:-1, cols] - market.funding[:-1, None])
     elif name == "carry":
         out = market.yields[:, cols] - market.yields[:, [0]]
     elif name == "rolldown":
@@ -462,8 +462,9 @@ def evaluate(tree: Node, market: MarketHistory, columns: tuple[int, ...]) -> Arr
     r"""Evaluate ``tree`` on ``market`` for the selected ``columns``: a ``D x len(columns)`` array.
 
     Row *t* uses data up to day *t* only. Fields (per column): ``yield`` in percent;
-    ``returns`` = :math:`100\,\mathrm{total}_{t-1}` (``total`` is a fraction, r(t-1) is known
-    at *t*); ``carry`` = yield minus the 3 Mo yield; ``rolldown`` = :math:`y(m) - y(m-1/12)`
+    ``returns`` = :math:`100\,(\mathrm{total}_{t-1} - \mathrm{funding}_{t-1})`, the excess
+    return over cash of r(t-1), known at *t* (``total`` and ``funding`` are fractions);
+    ``carry`` = yield minus the 3 Mo yield; ``rolldown`` = :math:`y(m) - y(m-1/12)`
     with the second yield interpolated linearly in nominal maturity over that day's finite
     stored yields (``nan`` outside their range); ``maturity`` in nominal years
     (0.25 ... 10); ``y3m``, ``y2``, ``y5``, ``y10`` broadcast; ``level``, ``slope``,

@@ -181,11 +181,15 @@ def test_broadcast_fields_do_not_need_the_column_selected(small_market: MarketHi
     assert _run("y10", small_market, (0,))[0, 0] == pytest.approx(4.5)
 
 
-def test_returns_is_percent_of_total_shifted_one_row(small_market: MarketHistory) -> None:
+def test_returns_is_the_excess_return_in_percent_shifted_one_row(
+    small_market: MarketHistory,
+) -> None:
+    """``returns`` on day t is r(t-1) over cash: 100 (total - funding) of the row before."""
     out = _run("returns", small_market)
     assert np.isnan(out[0]).all()
     for day in range(1, 6):
-        np.testing.assert_allclose(out[day], 100.0 * small_market.total[day - 1])
+        excess = small_market.total[day - 1] - small_market.funding[day - 1]
+        np.testing.assert_allclose(out[day], 100.0 * excess, rtol=1e-15)
 
 
 def test_rolldown_is_interpolated_by_hand(small_market: MarketHistory) -> None:
@@ -260,6 +264,8 @@ def _random_market(rng: np.random.Generator, days: int, missing: float) -> Marke
     yields[rng.random((days, 8)) < missing] = np.nan
     total = rng.normal(0.0, 0.002, (days, 8))
     total[-1] = np.nan
+    funding = rng.uniform(0.0, 0.0003, days)
+    funding[-1] = np.nan
     empty = np.full((days, 8), np.nan)
     return MarketHistory(
         days=tuple(date(2026, 1, 1) + timedelta(days=i) for i in range(days)),
@@ -268,7 +274,7 @@ def _random_market(rng: np.random.Generator, days: int, missing: float) -> Marke
         carry_roll=empty,
         rates=empty.copy(),
         dv01=empty.copy(),
-        funding=np.full(days, np.nan),
+        funding=funding,
     )
 
 
@@ -292,14 +298,17 @@ def test_bad_columns_raise_naming_them(
 
 
 def _perturbed(market: MarketHistory, t: int, rng: np.random.Generator) -> MarketHistory:
-    """Return ``market`` with total[t:] and yields[t+1:] replaced by noise.
+    """Return ``market`` with total[t:], funding[t:] and yields[t+1:] replaced by noise.
 
-    total[t] is r(t), known only at t+1, so it goes with the later rows.
+    total[t] is r(t), known only at t+1, so it goes with the later rows; ``returns`` on
+    day t+1 nets it of funding[t], so that goes too.
     """
     yields = market.yields.copy()
     total = market.total.copy()
+    funding = market.funding.copy()
     yields[t + 1 :] = rng.uniform(1.0, 7.0, yields[t + 1 :].shape)
     total[t:] = rng.normal(0.0, 0.05, total[t:].shape)
+    funding[t:] = rng.uniform(0.0, 0.001, funding[t:].shape)
     return MarketHistory(
         days=market.days,
         yields=yields,
@@ -307,7 +316,7 @@ def _perturbed(market: MarketHistory, t: int, rng: np.random.Generator) -> Marke
         carry_roll=market.carry_roll,
         rates=market.rates,
         dv01=market.dv01,
-        funding=market.funding,
+        funding=funding,
     )
 
 
@@ -410,7 +419,7 @@ _DAYS = 300
 def test_no_lookahead_property(
     tree: Node, t: int, seed: int, missing: float, columns: tuple[int, ...]
 ) -> None:
-    """Rows up to t do not change when total[t:] and yields[t+1:] are replaced by noise."""
+    """Rows up to t do not change when total[t:], funding[t:], yields[t+1:] become noise."""
     rng = np.random.default_rng(seed)
     market = _random_market(rng, _DAYS, missing)
     before = evaluate(tree, market, columns)
