@@ -68,7 +68,7 @@ class SplitMetrics:
 class PnlStats:
     """Annualised P/L, Sharpe and maximum drawdown of one daily P/L series.
 
-    ``sharpe`` is ``nan`` with fewer than 2 days or zero volatility; ``annual_pnl`` is
+    ``sharpe`` is ``nan`` with fewer than 2 days or a constant series; ``annual_pnl`` is
     ``nan`` only for an empty series.
     """
 
@@ -94,7 +94,9 @@ def pnl_stats(pnl: Array) -> PnlStats:
         \text{sharpe} = \sqrt{252}\,\bar p / s, \quad
         s^2 = \tfrac{1}{n-1}\sum (p_d-\bar p)^2
 
-    The Sharpe is ``nan`` when :math:`n < 2` or :math:`s = 0`. Drawdown is the largest fall
+    The Sharpe is ``nan`` when :math:`n < 2` or every :math:`p_d` is equal (then :math:`s`
+    is 0, or a rounding residue such as 1e-17 when the values are not exact in binary, so
+    the test is on the values themselves). Drawdown is the largest fall
     of the cumulative P/L :math:`C_k` from a peak to a later trough, with :math:`C_{-1} = 0`.
     Every Sharpe in the package comes from this function. See Sharpe [1] and Magdon-Ismail
     and Atiya [2].
@@ -107,7 +109,8 @@ def pnl_stats(pnl: Array) -> PnlStats:
     n = len(pnl)
     mean = float(pnl.mean()) if n else math.nan
     sd = float(pnl.std(ddof=1)) if n > 1 else math.nan
-    sharpe = mean * math.sqrt(TRADING_DAYS) / sd if sd > 0.0 else math.nan
+    constant = n < 2 or float(np.ptp(pnl)) == 0.0  # noqa: PLR2004 (a Sharpe needs 2 days)
+    sharpe = math.nan if constant else mean * math.sqrt(TRADING_DAYS) / sd
     return PnlStats(
         annual_pnl=mean * TRADING_DAYS,
         sharpe=sharpe,

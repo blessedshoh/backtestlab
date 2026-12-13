@@ -173,6 +173,17 @@ def test_pnl_stats_constant_series_has_no_sharpe() -> None:
     assert stats.max_drawdown == 0.0
 
 
+def test_pnl_stats_constant_inexact_series_has_no_sharpe() -> None:
+    # 0.1 is not exact in binary: the computed standard deviation is a rounding residue
+    # (about 1e-17, e.g. for 3 or 12 days), not zero, and must not become a Sharpe of 1e17.
+    for n in (3, 12, 30):
+        assert np.full(n, 0.1).std(ddof=1) > 0.0  # the residue this test is about
+    stats = pnl_stats(np.full(3, 0.1))
+    assert math.isnan(stats.sharpe)
+    assert stats.annual_pnl == pytest.approx(25.2)
+    assert stats.max_drawdown == 0.0
+
+
 def test_never_live_metrics_are_undefined() -> None:
     held = [[0.0, 0.0]] * 4
     m = metrics(_result([1.0, 2.0, 3.0, math.nan], held=held), None, None)

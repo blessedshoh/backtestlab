@@ -62,6 +62,24 @@ def test_block_length_constant_is_one() -> None:
     assert optimal_block_length(np.array([3.0])) == 1.0
 
 
+def test_block_length_by_hand() -> None:
+    # x = 2 + y with y = (1, -1, 0, 1, 0, 0, -2, 1, 0, -1, 0, 1); n = 12, mean 2 exactly,
+    # so the centred series is y. Sums of y_t y_(t+k) for k = 0..6: 10, -3, -3, 1, 2, 0, -4,
+    # so R(k) = those / 12 and rho(1..6) = -0.3, -0.3, 0.1, 0.2, 0, -0.4.
+    # K = max(5, ceil(sqrt(log10 12))) = max(5, ceil(1.039)) = 5;
+    # c sqrt(log10 n / n) = 2 sqrt(1.0792 / 12) = 0.5998.
+    # m = 1: |rho(2..6)| = 0.3, 0.1, 0.2, 0, 0.4 are all below 0.5998, so m_hat = 1.
+    # M = min(2 m_hat, floor(12 / 2)) = 2; lambda(1/2) = 1, lambda(2/2) = 0.
+    # g = R(0) + 2 lambda(1/2) R(1) = 10/12 - 6/12 = 1/3.
+    # G = 2 lambda(1/2) |1| R(1) = -6/12 = -1/2.
+    # D_SB = 2 g^2 = 2/9, so 2 G^2 / D = (1/2) / (2/9) = 9/4 and
+    # b = (9/4 * 12)^(1/3) = 27^(1/3) = 3, inside [1, min(3 sqrt 12, 12/3)] = [1, 4].
+    # The wrong constants give D = (4/3) g^2 -> 40.5^(1/3) = 3.434 and D = g^2 -> 54^(1/3) =
+    # 3.780, both also unclipped, so the test tells them apart.
+    y = np.array([1, -1, 0, 1, 0, 0, -2, 1, 0, -1, 0, 1], dtype=np.float64)
+    assert optimal_block_length(2.0 + y) == pytest.approx(3.0, rel=1e-12)
+
+
 def test_block_length_stays_within_bounds() -> None:
     # Clipped to [1, min(3 sqrt(n), n/3)]: a strongly persistent short series hits the cap.
     x = ar1(0.99, 60, 4)
