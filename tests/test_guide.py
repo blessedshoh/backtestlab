@@ -25,13 +25,13 @@ SENTENCES = {
     "trend-10y": "minus the change in the yield over the last 60 days",
     "carry-roll": "the rank of (the carry plus the roll-down) across maturities, from 0 to 1",
     "curve-2s10s": (
-        "1 where the maturity is greater than 5, otherwise minus 1 times "
+        "(1 where the maturity is greater than 5, otherwise minus 1) times "
         "(the 10-year yield minus the 2-year yield) measured in standard deviations "
         "from its 250-day average"
     ),
     "butterfly": (
         "the curvature factor measured in standard deviations from its 250-day average "
-        "times 2 where the maturity equals 5, otherwise minus 1"
+        "times (2 where the maturity equals 5, otherwise minus 1)"
     ),
 }
 

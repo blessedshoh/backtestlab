@@ -18,6 +18,23 @@ from backtestlab.formula.words import in_words
             "if(yield > y3m, 1, -1)",
             "1 where the yield is greater than the 3-month yield, otherwise minus 1",
         ),
+        # a call whose wording has a comma is bracketed as an operand, not on its own
+        (
+            "if(carry > 0, 1, -1) * yield",
+            "(1 where the carry is greater than 0, otherwise minus 1) times the yield",
+        ),
+        (
+            "yield * if(carry > 0, 1, -1)",
+            "the yield times (1 where the carry is greater than 0, otherwise minus 1)",
+        ),
+        (
+            "if(carry > 0, 1, -1) > yield",
+            "(1 where the carry is greater than 0, otherwise minus 1) is greater than the yield",
+        ),
+        (
+            "yield + rank(carry)",
+            "the yield plus (the rank of the carry across maturities, from 0 to 1)",
+        ),
         ("2.5", "2.5"),
         ("yield / y10 * 2", "the yield divided by the 10-year yield times 2"),
         ("yield - (y2 - y5)", "the yield minus (the 2-year yield minus the 5-year yield)"),
