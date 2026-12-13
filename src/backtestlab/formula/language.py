@@ -29,12 +29,16 @@ class Field:
         A formula that uses the field.
     unit
         Unit of the values, for display.
+    lookback
+        The history the field needs before its first value, in words for the guide:
+        ``"none"``, ``"1 day"`` or ``"250 days (the factor fit)"``.
     """
 
     name: str
     description: str
     example: str
     unit: str
+    lookback: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,24 +76,28 @@ class Operator:
     singular: str = ""
 
 
+_NONE = "none"
+_FACTOR_FIT = "250 days (the factor fit)"
+
 FIELDS: tuple[Field, ...] = (
-    Field("yield", "the yield", "-delta(yield, 20)", "percent"),
+    Field("yield", "the yield", "-delta(yield, 20)", "percent", _NONE),
     Field(
         "returns",
         "the return over cash since the previous close",
         "-ts_mean(returns, 5)",
         "percent",
+        "1 day",
     ),
-    Field("carry", "the carry", "rank(carry)", "percent"),
-    Field("rolldown", "the roll-down", "rank(rolldown)", "percent"),
-    Field("maturity", "the maturity", "-log(maturity)", "years"),
-    Field("y3m", "the 3-month yield", "yield - y3m", "percent"),
-    Field("y2", "the 2-year yield", "yield - y2", "percent"),
-    Field("y5", "the 5-year yield", "yield - y5", "percent"),
-    Field("y10", "the 10-year yield", "y10 - yield", "percent"),
-    Field("level", "the level factor", "-level", "bp"),
-    Field("slope", "the slope factor", "-slope * maturity", "bp"),
-    Field("curvature", "the curvature factor", "-curvature", "bp"),
+    Field("carry", "the carry", "rank(carry)", "percent", _NONE),
+    Field("rolldown", "the roll-down", "rank(rolldown)", "percent", _NONE),
+    Field("maturity", "the maturity", "-log(maturity)", "years", _NONE),
+    Field("y3m", "the 3-month yield", "yield - y3m", "percent", _NONE),
+    Field("y2", "the 2-year yield", "yield - y2", "percent", _NONE),
+    Field("y5", "the 5-year yield", "yield - y5", "percent", _NONE),
+    Field("y10", "the 10-year yield", "y10 - yield", "percent", _NONE),
+    Field("level", "the level factor", "-level", "bp", _FACTOR_FIT),
+    Field("slope", "the slope factor", "-slope * maturity", "bp", _FACTOR_FIT),
+    Field("curvature", "the curvature factor", "-curvature", "bp", _FACTOR_FIT),
 )
 
 OPERATORS: tuple[Operator, ...] = (

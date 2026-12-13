@@ -33,6 +33,10 @@ NAMES = (
     "luck_report",
     "LuckReport",
     "Attempts",
+    "EXAMPLES",
+    "TUTORIAL",
+    "Example",
+    "TutorialStep",
 )
 
 

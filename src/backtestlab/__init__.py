@@ -19,6 +19,7 @@ metrics::
 
 from backtestlab.backtest import BacktestResult, BacktestSettings, pnl_parts, run
 from backtestlab.formula import FormulaError, in_words, parse
+from backtestlab.guide import EXAMPLES, TUTORIAL, Example, TutorialStep
 from backtestlab.hedge import HedgeMode
 from backtestlab.luck import Attempts, LuckReport, luck_report
 from backtestlab.market import MarketHistory
@@ -27,16 +28,20 @@ from backtestlab.storage import bundled_history, load_history
 from backtestlab.universe import UNIVERSE, select
 
 __all__ = [
+    "EXAMPLES",
+    "TUTORIAL",
     "UNIVERSE",
     "Attempts",
     "BacktestResult",
     "BacktestSettings",
+    "Example",
     "FormulaError",
     "HedgeMode",
     "LuckReport",
     "MarketHistory",
     "Metrics",
     "SplitMetrics",
+    "TutorialStep",
     "bundled_history",
     "in_words",
     "load_history",
