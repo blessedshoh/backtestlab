@@ -1,5 +1,6 @@
 """Shared synthetic markets (a few Treasury days, built by hand, no files) and ``impl``."""
 
+import importlib
 from collections.abc import Callable
 from datetime import date
 from types import ModuleType
@@ -19,6 +20,8 @@ ENGINE: dict[str, ModuleType] = {
     "test_market_day": market,
     "test_parser_core": parser,
     "test_backtest": backtest,
+    # The package re-exports a function named `bootstrap`, so take the submodule by name.
+    "test_bootstrap_core": importlib.import_module("backtestlab.luck.bootstrap"),
 }
 
 
