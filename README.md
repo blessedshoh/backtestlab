@@ -146,6 +146,41 @@ python scripts/build_history.py
   in basis points of yield: changing the DV01 held by *h* dollars per bp costs `cost_bp` times
   *h* dollars. The daily roll of the constant-maturity bonds is not charged.
 
+## Service
+
+`backtestlab.service` is what the website's API calls. It turns a JSON payload into the
+library's settings, calls the library, and turns the result back into JSON. It computes
+nothing itself.
+
+```python
+from backtestlab import bundled_history
+from backtestlab.service import handle, top_up
+
+market = bundled_history()
+handle("check", {"formula": "-delta( yield ,20)"}, market)
+# {"formula": "-delta(yield, 20)", "words": "minus the change in the yield over the last
+#  20 days", "numbers": [{"ordinal": 0, "value": 20.0, "start": 15, "isWindow": True}],
+#  "lastDay": "2026-12-11"}
+```
+
+| Route | Payload | Response |
+|---|---|---|
+| `language` | `{}` | `fields`, `operators`, `examples`, `tutorial`, `tenors`, `limits`, `lastDay`, and `worked`: the guide's worked example, `-delta(yield, 20)` on 2 Yr, 5 Yr and 10 Yr with the parallel hedge, on 2024-03-01 (each tenor's formula value, its position before the hedge and the position held after it). |
+| `check` | `{formula}` | `formula` (rewritten with standard spacing), `words`, `numbers`, `lastDay`; or `error: {message, position, suggestion, name}` and `lastDay`, where `name` is the known field or function the error is about. |
+| `run` | `{formula, tenors, hedge, costBp, delay, split, attempts: {count, sharpes}}` | `formula`, `words`, `lastDay`, `split`, `days`, `pnl` (`null` before the first live day and on the last day), `metrics`, `bootstrap` (`inSample`, `outOfSample`, `full`), `random`, `deflated`, `sensitivity`, `verdict`. |
+
+- Responses are strict JSON: a number that is not finite is `null`, dates are `YYYY-MM-DD`,
+  keys are camelCase, and each luck test's result keeps its fields and nesting.
+- `run` always uses 1,000 bootstrap paths, 1,000 random strategies and seed 0. The visitor
+  can't change them.
+- A payload with an unknown or missing key, a wrong type or a value out of range raises
+  `PayloadError`, naming the key and the value. So does a `run` formula that does not parse.
+  `costBp` runs from 0 to 10 and `delay` is 0 or 1. A `null` in `attempts.sharpes` is a try
+  whose Sharpe was undefined: it counts in `count` but has no value.
+- `top_up(market, body)` reads the bonds site's `/history.json` body (`tenors`, `days` and
+  percent `yields`, `null` where a tenor was not published) and appends the days after the
+  last stored day.
+
 Treasury par yields are public-domain data from the U.S. Department of the Treasury.
 
 Licence: MIT.
