@@ -16,6 +16,7 @@ References
 import math
 from dataclasses import dataclass
 from datetime import date
+from itertools import pairwise
 from typing import Literal, get_args
 
 import numpy as np
@@ -162,6 +163,28 @@ def run(market: MarketHistory, settings: BacktestSettings) -> BacktestResult:
     )
 
 
+def _check_columns(columns: tuple[int, ...]) -> None:
+    """Raise unless ``columns`` are distinct universe column numbers in increasing order."""
+    last = len(UNIVERSE) - 1
+    if not columns:
+        msg = f"columns must name at least one column (0 to {last}); got {columns!r}"
+        raise ValueError(msg)
+    for column in columns:
+        number: object = column
+        if type(number) is not int:
+            msg = (
+                f"columns must be integers (universe column numbers 0 to {last}); got "
+                f"{number!r} ({type(number).__name__}) in {columns!r}"
+            )
+            raise ValueError(msg)
+        if not 0 <= column <= last:
+            msg = f"column {column} is outside the universe's columns 0 to {last} in {columns!r}"
+            raise ValueError(msg)
+    if any(a >= b for a, b in pairwise(columns)):
+        msg = f"columns must be strictly increasing, as select returns them; got {columns!r}"
+        raise ValueError(msg)
+
+
 def pnl_parts(
     held: Array, market: MarketHistory, columns: tuple[int, ...], cost_bp: float
 ) -> tuple[Array, Array, Array, Array, Array]:
@@ -188,13 +211,16 @@ def pnl_parts(
     Raises
     ------
     ValueError
-        If ``held`` is not ``D x len(columns)``; the message names both shapes.
+        If ``columns`` is empty, holds anything but integers from 0 to 7, or is not
+        strictly increasing (as ``select`` returns it); or if ``held`` is not
+        ``D x len(columns)``. The message names the offending values or both shapes.
 
     References
     ----------
     .. [1] Fabozzi, *Fixed Income Mathematics*, 4th ed., ch. 4.
     .. [2] Grinold and Kahn, *Active Portfolio Management*, 2nd ed., ch. 16.
     """
+    _check_columns(columns)
     expected = (len(market.days), len(columns))
     if held.shape != expected:
         msg = f"held has shape {held.shape}, expected {expected} (days x selected columns)"

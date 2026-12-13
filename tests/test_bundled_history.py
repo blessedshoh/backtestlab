@@ -52,6 +52,22 @@ def test_no_row_is_missing_but_the_last(bundled: MarketHistory) -> None:
     assert np.isfinite(bundled.funding[:-1]).all()
 
 
+# Rows whose carry_roll or rates are nan in every tenor, besides the last (tomorrow
+# unknown): 1990-03-01 -> 03-02, whose re-dated curve (3 Yr = 5 Yr = 8.53 %) raises
+# "invalid value" in MonotoneConvex, so the curve is unsound for every bond (F2). Any
+# other such row is a new curve failure to look at, not noise to accept.
+ALL_NAN_CARRY_DAYS = (date(1990, 3, 1),)
+
+
+def test_rows_without_any_carry_are_the_documented_ones(bundled: MarketHistory) -> None:
+    """``carry_roll`` or ``rates`` is ``nan`` in a whole row only on the listed days."""
+    for name in ("carry_roll", "rates"):
+        array = getattr(bundled, name)
+        assert np.isnan(array[-1]).all(), name
+        empty = [bundled.days[i] for i in np.flatnonzero(np.isnan(array[:-1]).all(axis=1))]
+        assert tuple(empty) == ALL_NAN_CARRY_DAYS, (name, [str(day) for day in empty[:10]])
+
+
 def test_ten_year_mean_daily_return_is_small(bundled: MarketHistory) -> None:
     """A daily mean of 0.1 % would be about 29 % a year: no Treasury note earns that."""
     mean = float(np.nanmean(bundled.total[:-1, TEN_YEAR]))

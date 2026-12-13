@@ -84,6 +84,12 @@ Activate it. On Windows (PowerShell):
 .venv\Scripts\Activate.ps1
 ```
 
+On Windows (cmd.exe):
+
+```
+.venv\Scripts\activate.bat
+```
+
 On macOS and Linux:
 
 ```

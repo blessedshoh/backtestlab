@@ -84,6 +84,26 @@ def test_pnl_parts_rejects_a_mismatched_book(small_market: MarketHistory) -> Non
         engine.pnl_parts(np.zeros((6, 2)), small_market, (7,), 0.0)
 
 
+@pytest.mark.parametrize(
+    ("columns", "match"),
+    [
+        ((-1,), r"column -1 is outside .* 0 to 7.*\(-1,\)"),
+        ((3, 8), r"column 8 is outside .* 0 to 7.*\(3, 8\)"),
+        ((7, 3), r"strictly increasing.*\(7, 3\)"),
+        ((3, 3), r"strictly increasing.*\(3, 3\)"),
+        ((3.0,), r"integers.*3\.0 \(float\)"),
+        ((True,), r"integers.*True \(bool\)"),
+        ((), r"at least one column.*\(\)"),
+    ],
+)
+def test_pnl_parts_rejects_bad_columns(
+    small_market: MarketHistory, columns: tuple[int, ...], match: str
+) -> None:
+    """Columns are universe column numbers as ``select`` gives them; nothing else is read."""
+    with pytest.raises(ValueError, match=match):
+        engine.pnl_parts(np.zeros((6, len(columns))), small_market, columns, 0.0)
+
+
 def test_delay_defaults_to_one() -> None:
     settings = engine.BacktestSettings(
         formula="1", tenors=("10 Yr",), hedge="none", cost_bp=0.0, split=date(2010, 1, 1)
