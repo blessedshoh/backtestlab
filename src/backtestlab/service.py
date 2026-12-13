@@ -64,8 +64,6 @@ __all__ = [
 
 Json: TypeAlias = bool | int | float | str | list["Json"] | dict[str, "Json"] | None
 
-ROUTES = ("language", "check", "run")
-
 N_BOOTSTRAP = MAX_PATHS
 """Bootstrap paths per run: the library's limit, 1,000 (plan Decision 2)."""
 N_RANDOM = MAX_SHIFTS
@@ -87,6 +85,7 @@ _DELAYS: dict[int, Literal[0, 1]] = {0: 0, 1: 1}
 _PERCENT = 100.0
 _ISO_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", re.ASCII)
 _SHOWN = 60  # characters of a rejected value shown in a message
+_HUGE = 10**18  # an integer beyond this is shown by its size, not its digits
 _NAMES = frozenset(f.name for f in FIELDS) | frozenset(o.name for o in OPERATORS)
 # The parser's errors that are about one known field or operator, read from its messages
 # (backtestlab.formula.parser): a function written without arguments, a field written as a
@@ -107,10 +106,16 @@ class PayloadError(ValueError):
 # -- reading the payload -----------------------------------------------------------------
 
 
-def _shown(value: object) -> str:
-    """Return ``repr(value)``, cut to 60 characters, for an error message."""
-    text = repr(value)
+def _cut(text: str) -> str:
+    """Return ``text`` cut to 60 characters, for an error message."""
     return text if len(text) <= _SHOWN else f"{text[: _SHOWN - 3]}..."
+
+
+def _shown(value: object) -> str:
+    """Return ``repr(value)``, cut to 60 characters; a huge integer is described by its size."""
+    if isinstance(value, int) and not isinstance(value, bool) and abs(value) > _HUGE:
+        return f"an integer of {value.bit_length()} bits"
+    return _cut(repr(value))
 
 
 def _keys(payload: Mapping[str, object], expected: tuple[str, ...], where: str) -> None:
@@ -154,10 +159,14 @@ def _number(value: object, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, int | float):
         msg = f"field {name!r} must be a number; received {_shown(value)}"
         raise PayloadError(msg)
-    if not math.isfinite(value):
+    try:
+        number = float(value)  # an int past the float range raises OverflowError here
+    except OverflowError:
+        number = math.inf
+    if not math.isfinite(number):
         msg = f"field {name!r} must be a finite number; received {_shown(value)}"
         raise PayloadError(msg)
-    return float(value)
+    return number
 
 
 def _iso_day(value: object, name: str) -> date:
@@ -228,21 +237,21 @@ def handle(route: str, payload: Mapping[str, object], market: MarketHistory) -> 
     Raises
     ------
     PayloadError
-        For an unknown route, or a payload with a missing or unknown key, a wrong type or
-        a value out of range; the message names the key and the value.
+        For an unknown route, a payload that is not an object, or one with a missing or
+        unknown key, a wrong type or a value out of range; the message names the key and
+        the value.
 
     References
     ----------
     .. [1] RFC 8259 (strict JSON: ``null`` for a number that is not finite).
     """
-    handlers: dict[str, Callable[[Mapping[str, object], MarketHistory], dict[str, object]]] = {
-        "language": _language,
-        "check": _check,
-        "run": _run,
-    }
-    handler = handlers.get(route)
+    handler = _HANDLERS.get(route)
     if handler is None:
         msg = f"unknown route {_shown(route)}; the routes are {list(ROUTES)}"
+        raise PayloadError(msg)
+    payload_object: object = payload  # the annotation is not enforced at run time
+    if not isinstance(payload_object, Mapping):
+        msg = f"the {route} payload must be a JSON object; received {_shown(payload_object)}"
         raise PayloadError(msg)
     return handler(payload, market)
 
@@ -346,7 +355,7 @@ def _formula(value: object) -> tuple[str, Node]:
     try:
         return text, parse(text)
     except FormulaError as error:
-        msg = f"field 'formula' {_shown(text)} does not parse: {error}"
+        msg = f"field 'formula' {_shown(text)} does not parse: {_cut(str(error))}"
         raise PayloadError(msg) from error
 
 
@@ -452,6 +461,16 @@ def _run(payload: Mapping[str, object], market: MarketHistory) -> dict[str, obje
     }
 
 
+_HANDLERS: dict[str, Callable[[Mapping[str, object], MarketHistory], dict[str, object]]] = {
+    "language": _language,
+    "check": _check,
+    "run": _run,
+}
+
+ROUTES = tuple(_HANDLERS)
+"""The routes ``handle`` answers: ``("language", "check", "run")``."""
+
+
 # -- the history top-up ------------------------------------------------------------------
 
 
@@ -469,7 +488,7 @@ def top_up(market: MarketHistory, body: Mapping[str, object]) -> MarketHistory:
     Raises
     ------
     PayloadError
-        If the body is malformed: a missing key, a universe tenor missing from or
+        If the body is malformed: not an object, a missing key, a universe tenor missing from or
         repeated in ``tenors``, a day that is not ``YYYY-MM-DD``, a row of the wrong length, a yield
         that is not a finite number or ``null``, or newer days out of order. The message
         names the key and the value.
@@ -479,9 +498,13 @@ def top_up(market: MarketHistory, body: Mapping[str, object]) -> MarketHistory:
     .. [1] U.S. Department of the Treasury, *Daily Treasury Par Yield Curve Rates*
        (yields published in percent).
     """
+    body_object: object = body  # the annotation is not enforced at run time
+    if not isinstance(body_object, Mapping):
+        msg = f"the history body must be a JSON object; received {_shown(body_object)}"
+        raise PayloadError(msg)
     for key in ("tenors", "days", "yields"):
         if key not in body:
-            msg = f"missing field {key!r} in the history body; received {sorted(body)}"
+            msg = f"missing field {key!r} in the history body; received {sorted(map(str, body))}"
             raise PayloadError(msg)
     tenors = _list(body["tenors"], "tenors")
     labels = [_string(t, f"tenors[{k}]") for k, t in enumerate(tenors)]

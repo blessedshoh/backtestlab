@@ -6,8 +6,10 @@ Expected values come from direct library calls (``luck_report``, ``run``, ``eval
 
 import json
 import math
+from collections.abc import Mapping
 from datetime import date
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 import pytest
@@ -77,6 +79,15 @@ def test_routes() -> None:
 def test_unknown_route_is_a_payload_error(market: MarketHistory) -> None:
     with pytest.raises(PayloadError, match="'price'"):
         handle("price", {}, market)
+
+
+@pytest.mark.parametrize("route", ROUTES)
+@pytest.mark.parametrize("payload", [None, ["formula"], "formula"])
+def test_a_payload_that_is_not_an_object_is_a_payload_error(
+    market: MarketHistory, route: str, payload: object
+) -> None:
+    with pytest.raises(PayloadError, match="must be a JSON object"):
+        handle(route, cast("Mapping[str, object]", payload), market)
 
 
 # -- check -------------------------------------------------------------------------------
@@ -228,6 +239,7 @@ def _reject(market: MarketHistory, payload: dict[str, object], pattern: str) -> 
         ({"costBp": -1}, r"'costBp'.*-1"),
         ({"costBp": 11}, r"'costBp'.*11"),
         ({"costBp": "1"}, r"'costBp'.*'1'"),
+        ({"costBp": 10**400}, r"'costBp'.*an integer of 1329 bits"),
         ({"delay": 2}, r"'delay'.*2"),
         ({"delay": True}, r"'delay'.*True"),
         ({"tenors": []}, r"'tenors'.*\[\]"),
@@ -241,6 +253,7 @@ def _reject(market: MarketHistory, payload: dict[str, object], pattern: str) -> 
         ({"attempts": {"count": True, "sharpes": []}}, r"'attempts.count'.*True"),
         ({"attempts": {"count": 1, "sharpes": [0.1], "x": 1}}, r"'x'.*'attempts'"),
         ({"attempts": {"count": 1, "sharpes": [500.0]}}, r"'attempts'.*500"),
+        ({"attempts": {"count": 1, "sharpes": [10**400]}}, r"'attempts.sharpes\[0\]'.*1329"),
         ({"attempts": [3]}, r"'attempts'.*\[3\]"),
         ({"formula": "-delta(yield, 20)" + " " * 484}, r"'formula'.*501 characters"),
         ({"formula": "-delta(yeild, 20)"}, r"'formula'.*yeild.*did you mean `yield`"),
@@ -248,6 +261,24 @@ def _reject(market: MarketHistory, payload: dict[str, object], pattern: str) -> 
 )
 def test_run_rejects(market: MarketHistory, changes: dict[str, object], pattern: str) -> None:
     _reject(market, run_payload(**changes), pattern)
+
+
+def test_run_cuts_a_long_formula_error(market: MarketHistory) -> None:
+    """A 10,000-character unknown name: the message stays short, the name cut."""
+    with pytest.raises(PayloadError, match=r"'formula'.*does not parse") as caught:
+        handle("run", run_payload(formula="y" * 10_000), market)
+    assert len(str(caught.value)) < 200
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{"costBp": 0}, {"costBp": 10}, {"delay": 0}],
+)
+def test_run_accepts_the_bounds(market: MarketHistory, changes: dict[str, object]) -> None:
+    payload = run_payload(formula="-delta(yield, 250)", tenors=["10 Yr"], hedge="none")
+    payload.update(changes)
+    body = json.loads(strict(handle("run", payload, market)))
+    assert body["lastDay"] == market.days[-1].isoformat()
 
 
 def test_run_rejects_a_missing_key(market: MarketHistory) -> None:
@@ -467,6 +498,7 @@ def _malformed(body: dict[str, object], **changes: object) -> dict[str, object]:
         ({"yields": [[1.0] * 10] * 2}, r"'yields'.*2.*'days'.*3"),
         ({"yields": [["4.1"] * 10] * 3}, r"'yields\[0\]\[0\]'.*'4.1'"),
         ({"yields": [[math.inf] * 10] * 3}, r"'yields\[0\]\[0\]'.*inf"),
+        ({"yields": [[10**400] * 10] * 3}, r"'yields\[0\]\[0\]'.*1329 bits"),
         ({"days": ["2026-12-16", "2026-12-15", "2026-12-17"]}, r"'days'.*2026-12-15"),
     ],
 )
@@ -477,6 +509,12 @@ def test_top_up_rejects_a_malformed_body(
     body["days"] = ["2026-12-14", "2026-12-15", "2026-12-16"]
     with pytest.raises(PayloadError, match=pattern):
         top_up(market, _malformed(body, **changes))
+
+
+@pytest.mark.parametrize("body", [None, [], ["tenors", "days", "yields"], [1, "a"], "days"])
+def test_top_up_rejects_a_body_that_is_not_an_object(market: MarketHistory, body: object) -> None:
+    with pytest.raises(PayloadError, match="must be a JSON object"):
+        top_up(market, cast("Mapping[str, object]", body))
 
 
 def test_top_up_rejects_a_body_without_days(market: MarketHistory) -> None:
