@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import numpy as np
 from numpy.typing import NDArray
 
-from backtestlab.backtest import BacktestResult, BacktestSettings, run
+from backtestlab.backtest import BacktestResult, BacktestSettings, run_shared, shared_factors
 from backtestlab.luck.bootstrap import MAX_PATHS, BootstrapResult, bootstrap
 from backtestlab.luck.deflated import Attempts, DeflatedSharpe, deflated_sharpe
 from backtestlab.luck.sensitivity import Sensitivity, sensitivity
@@ -51,7 +51,9 @@ def luck_report(
     bootstrap (three) and of the random shifts come from ``numpy.random.SeedSequence(seed)
     .spawn(4)``, one child each, so no two share a stream. The verdict is
     :func:`backtestlab.luck.verdict.verdict` on the in-sample and out-of-sample Sharpe, the
-    out-of-sample share of random strategies and the deflated Sharpe. Sources: Politis and
+    out-of-sample share of random strategies and the deflated Sharpe. The trailing factors
+    are fitted once and shared by the run and every sensitivity variant (results are
+    bit-identical to fitting them per run). Sources: Politis and
     Romano (1994) for the bootstrap, Bailey and Lopez de Prado (2014) for the deflated
     Sharpe.
 
@@ -65,7 +67,8 @@ def luck_report(
     children = [int(c.generate_state(1)[0]) for c in np.random.SeedSequence(seed).spawn(4)]
     seeds, shift_int = children[:3], children[3]
 
-    result = run(market, settings)
+    shared = shared_factors(market, settings)  # fitted once, for the run and 27 variants
+    result = run_shared(market, settings, shared)
     summary = split_metrics(result)
     start = live_start(result.positions)
     live = np.isfinite(result.pnl)
@@ -83,7 +86,7 @@ def luck_report(
     )
     random = random_shifts(result, market, n_shifts=n_random, seed=shift_int)
     deflated = deflated_sharpe(result.pnl[masks[0]], attempts)
-    sens = sensitivity(market, settings)
+    sens = sensitivity(market, settings, shared)
     judged = verdict(
         summary.in_sample.sharpe,
         summary.out_of_sample.sharpe,

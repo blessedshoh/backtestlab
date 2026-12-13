@@ -496,8 +496,43 @@ def evaluate(tree: Node, market: MarketHistory, columns: tuple[int, ...]) -> Arr
        cross-sectional operators.
     .. [2] Kendall and Gibbons, *Rank Correlation Methods*, 5th ed.: mid-ranks.
     """
+    return evaluate_with_factors(tree, market, columns, None)
+
+
+def uses_factors(tree: Node) -> bool:
+    """Return whether ``tree`` names a factor field (``level``, ``slope`` or ``curvature``)."""
+    return bool(_references(tree) & set(_FACTORS))
+
+
+def evaluate_with_factors(
+    tree: Node, market: MarketHistory, columns: tuple[int, ...], factors: TrailingFactors | None
+) -> Array:
+    """Return :func:`evaluate` of ``tree``, reading factor fields from ``factors`` if given.
+
+    ``factors`` must be ``trailing_factors(market, columns)`` (default window), computed
+    once by a caller that evaluates many trees on the same market and columns; with
+    ``None`` they are computed here when the tree names a factor field. The result is
+    bit-identical to :func:`evaluate`, whose formulas and sources apply unchanged.
+
+    Raises
+    ------
+    ValueError
+        If ``columns`` is empty, repeated, unsorted or outside the universe, or if
+        ``factors`` does not have one row per day and one loading per column (naming both
+        shapes).
+    """
     _check_columns(columns)
-    names = _references(tree)
-    factors = trailing_factors(market, columns) if names & set(_FACTORS) else None
+    if factors is None:
+        if uses_factors(tree):
+            factors = trailing_factors(market, columns)
+    else:
+        expected = (len(market.days), 3, len(columns))
+        if factors.loadings.shape != expected or factors.scores.shape != expected[:2]:
+            msg = (
+                f"factors have loadings {factors.loadings.shape} and scores "
+                f"{factors.scores.shape}, expected {expected} and {expected[:2]} "
+                "(days x 3 x selected columns)"
+            )
+            raise ValueError(msg)
     with np.errstate(all="ignore"):
         return _walk(tree, _Context(market, columns, factors))

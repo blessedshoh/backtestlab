@@ -15,7 +15,7 @@ References
 import math
 from dataclasses import dataclass
 
-from backtestlab.backtest import BacktestSettings, run
+from backtestlab.backtest import BacktestSettings, SharedFactors, run_shared, shared_factors
 from backtestlab.formula import FormulaError, numbers, parse, replace_numbers, to_text
 from backtestlab.formula.tree import window_ordinals
 from backtestlab.market import MarketHistory
@@ -66,7 +66,9 @@ def _value(base: float, k: int, *, is_window: bool) -> float:
     return float(min(max(math.floor(x + 0.5), MIN_WINDOW), MAX_WINDOW))
 
 
-def sensitivity(market: MarketHistory, settings: BacktestSettings) -> Sensitivity:
+def sensitivity(
+    market: MarketHistory, settings: BacktestSettings, shared: SharedFactors | None = None
+) -> Sensitivity:
     r"""Vary each of the first three numbers of the formula, one at a time, over 9 values.
 
     For number :math:`b` and :math:`k = 0, \dots, 8` the value is
@@ -77,6 +79,11 @@ def sensitivity(market: MarketHistory, settings: BacktestSettings) -> Sensitivit
     kept (a variant the parser rejects gives ``nan``). Only in-sample days enter: a
     smooth plateau across the nine values is robust, a lone spike is a fit.
 
+    The trailing factors (for a ``parallel_slope`` hedge or a factor field) do not depend
+    on the formula's numbers, so they are fitted once, or taken from ``shared``
+    (:func:`backtestlab.backtest.shared_factors` of the same market and settings), and
+    reused by every variant; each Sharpe is bit-identical to ``run`` on that variant.
+
     References
     ----------
     .. [1] Bailey, D. H., Borwein, J. M., López de Prado, M., Zhu, Q. J., "Pseudo-Mathematics
@@ -84,6 +91,8 @@ def sensitivity(market: MarketHistory, settings: BacktestSettings) -> Sensitivit
     """
     tree = parse(settings.formula)
     windows = window_ordinals(tree)
+    if shared is None:
+        shared = shared_factors(market, settings)
     lines: list[SensitivityLine] = []
     for number in numbers(tree)[:MAX_NUMBERS]:
         is_window = number.ordinal in windows
@@ -116,7 +125,7 @@ def sensitivity(market: MarketHistory, settings: BacktestSettings) -> Sensitivit
                 split=settings.split,
                 delay=settings.delay,
             )
-            sharpes.append(split_metrics(run(market, varied)).in_sample.sharpe)
+            sharpes.append(split_metrics(run_shared(market, varied, shared)).in_sample.sharpe)
         lines.append(
             SensitivityLine(number.ordinal, number.value, is_window, values, tuple(sharpes), "")
         )

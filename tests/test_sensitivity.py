@@ -11,7 +11,7 @@ from datetime import date
 import numpy as np
 from numpy.typing import NDArray
 
-from backtestlab.backtest import BacktestSettings, run
+from backtestlab.backtest import BacktestSettings, run, shared_factors
 from backtestlab.luck.sensitivity import sensitivity
 from backtestlab.market import MarketHistory
 from backtestlab.metrics import split_metrics
@@ -106,3 +106,50 @@ def test_uses_in_sample_only() -> None:
     a = sensitivity(MARKET, settings).lines[0].sharpes
     b = sensitivity(other, settings).lines[0].sharpes
     np.testing.assert_array_equal(a, b)
+
+
+def _recent(start: date, stop: date) -> MarketHistory:
+    """Return the bundled history's days in [start, stop), so that plain runs are cheap."""
+    keep = [i for i, d in enumerate(MARKET.days) if start <= d < stop]
+    rows = slice(keep[0], keep[-1] + 1)
+    return MarketHistory(
+        days=MARKET.days[rows],
+        yields=MARKET.yields[rows],
+        total=MARKET.total[rows],
+        carry_roll=MARKET.carry_roll[rows],
+        rates=MARKET.rates[rows],
+        dv01=MARKET.dv01[rows],
+        funding=MARKET.funding[rows],
+    )
+
+
+def test_shared_factors_give_the_plain_runs_sharpes() -> None:
+    """Fitting the factors once gives bit-identical Sharpes to a plain ``run`` per variant.
+
+    A ``parallel_slope`` hedge and a ``slope`` field both use the trailing PCA; the
+    expected value of each point is ``run`` on that variant's own formula text, written
+    out here, which fits the factors afresh.
+    """
+    market = _recent(date(2015, 1, 1), date(2020, 1, 1))
+    settings = BacktestSettings(
+        formula="ts_zscore(yield, 60) * delta(slope, 20)",
+        tenors=("2 Yr", "3 Yr", "5 Yr", "7 Yr", "10 Yr"),
+        hedge="parallel_slope",
+        cost_bp=0.5,
+        split=date(2018, 1, 1),
+    )
+    shared = shared_factors(market, settings)
+    assert shared.factors is not None
+    for result in (sensitivity(market, settings), sensitivity(market, settings, shared)):
+        assert [line.values for line in result.lines] == [
+            (30, 36, 42, 50, 60, 71, 85, 101, 120),
+            (10, 12, 14, 17, 20, 24, 28, 34, 40),
+        ]
+        for line in result.lines:
+            for value, sharpe in zip(line.values, line.sharpes, strict=True):
+                windows = (int(value), 20) if line.ordinal == 0 else (60, int(value))
+                text = f"ts_zscore(yield, {windows[0]}) * delta(slope, {windows[1]})"
+                plain = dataclasses.replace(settings, formula=text)
+                expected = split_metrics(run(market, plain)).in_sample.sharpe
+                assert math.isfinite(expected)
+                assert sharpe == expected, (line.ordinal, value)

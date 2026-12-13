@@ -22,9 +22,10 @@ from typing import Literal, get_args
 import numpy as np
 from numpy.typing import NDArray
 
-from backtestlab.factors import trailing_factors
-from backtestlab.formula.evaluate import evaluate
+from backtestlab.factors import TrailingFactors, trailing_factors
+from backtestlab.formula.evaluate import evaluate_with_factors, uses_factors
 from backtestlab.formula.parser import parse
+from backtestlab.formula.tree import Node
 from backtestlab.hedge import HedgeMode, hedge
 from backtestlab.market import MarketHistory
 from backtestlab.sizing import size
@@ -137,15 +138,89 @@ def run(market: MarketHistory, settings: BacktestSettings) -> BacktestResult:
     .. [1] Fabozzi, *Fixed Income Mathematics*, 4th ed., ch. 4.
     .. [2] Grinold and Kahn, *Active Portfolio Management*, 2nd ed., ch. 16.
     """
+    return _run(market, settings, None)
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class SharedFactors:
+    """Trailing factors fitted once for one market and one set of maturities.
+
+    ``factors`` is ``trailing_factors(market, columns)`` (default 250-day window), or
+    ``None`` when the settings it was made for need no factors. The fit does not depend on
+    the formula's numbers, so the luck tests make one with :func:`shared_factors` and
+    hand it to :func:`run_shared` for every re-run. Equality is identity.
+    """
+
+    market: MarketHistory
+    columns: tuple[int, ...]
+    factors: TrailingFactors | None
+
+
+def _factor_needs(
+    tree: Node, settings: BacktestSettings, columns: tuple[int, ...]
+) -> tuple[bool, bool]:
+    """Return whether the formula, and whether the hedge, needs the trailing factors."""
+    in_hedge = settings.hedge == "parallel_slope" and len(columns) >= 3  # noqa: PLR2004
+    return uses_factors(tree), in_hedge
+
+
+def shared_factors(market: MarketHistory, settings: BacktestSettings) -> SharedFactors:
+    """Fit the trailing factors that ``run(market, settings)`` would fit, once.
+
+    They are fitted when the formula names ``level``, ``slope`` or ``curvature``, or the
+    hedge is ``parallel_slope`` on at least 3 maturities; otherwise ``factors`` is
+    ``None``. See :func:`backtestlab.factors.trailing_factors` for the fit (Litterman and
+    Scheinkman, 1991).
+
+    Raises
+    ------
+    FormulaError
+        If the formula text does not parse.
+    """
+    columns = select(settings.tenors)
+    in_formula, in_hedge = _factor_needs(parse(settings.formula), settings, columns)
+    factors = trailing_factors(market, columns) if in_formula or in_hedge else None
+    return SharedFactors(market, columns, factors)
+
+
+def run_shared(
+    market: MarketHistory, settings: BacktestSettings, shared: SharedFactors
+) -> BacktestResult:
+    """Return ``run(market, settings)``, reusing the factors fitted in ``shared``.
+
+    The result is bit-identical to :func:`run`: the same deterministic fit, done once
+    instead of on every call. If ``shared`` holds no factors and these settings need them,
+    they are fitted here.
+
+    Raises
+    ------
+    ValueError
+        If ``shared`` was made for another market or other maturities (naming both).
+    FormulaError
+        As :func:`run`.
+    """
+    columns = select(settings.tenors)
+    if shared.market is not market or shared.columns != columns:
+        msg = (
+            f"shared factors were fitted for columns {shared.columns} of another market "
+            f"or other maturities; these settings select columns {columns}"
+        )
+        raise ValueError(msg)
+    return _run(market, settings, shared.factors)
+
+
+def _run(
+    market: MarketHistory, settings: BacktestSettings, factors: TrailingFactors | None
+) -> BacktestResult:
+    """Do :func:`run`, with the trailing factors given (or ``None``: fitted if needed)."""
     columns = select(settings.tenors)
     labels = tuple(UNIVERSE[i].label for i in columns)
-    raw = evaluate(parse(settings.formula), market, columns)
-    factors = (
-        trailing_factors(market, columns)
-        if settings.hedge == "parallel_slope" and len(columns) >= 3  # noqa: PLR2004
-        else None
-    )
-    target = size(hedge(raw, settings.hedge, factors, labels), BOOK_DV01)
+    tree = parse(settings.formula)
+    in_formula, in_hedge = _factor_needs(tree, settings, columns)
+    if factors is None and (in_formula or in_hedge):
+        factors = trailing_factors(market, columns)
+    raw = evaluate_with_factors(tree, market, columns, factors if in_formula else None)
+    target = size(hedge(raw, settings.hedge, factors if in_hedge else None, labels), BOOK_DV01)
     held = _shift(target, settings.delay)
 
     pnl, carry_part, rates_part, funding_part, cost_part = pnl_parts(
