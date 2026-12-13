@@ -24,6 +24,8 @@ Proll   the same bond, priced tomorrow on today's yields ("a day passed, nothing
 """
 
 import math  # noqa: F401
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import date
 
 import numpy as np
@@ -89,19 +91,42 @@ def par_curve(day: TreasuryDay) -> DiscountCurve:
 def curve_is_sound(bond: Bond, curve: DiscountCurve, as_of: date) -> bool:
     """Done for you. Say whether ``curve`` gives usable discount factors for ``bond``.
 
-    Only the edge-case test needs it. On rare days two neighbouring par yields are equal,
+    Only the edge-case tests need it. On rare days two neighbouring par yields are equal,
     and bondlab's MonotoneConvex then divides 0 by 0 at the end of that interval. The
     curve gives discount factors above 1 or ``nan`` there. With non-negative forward rates
-    discount factors can only fall, so a rise, a value of 0 or less, or a non-finite value
-    means the curve can't be used: every cell priced on it should be ``nan``. Call it
-    inside ``np.errstate(invalid="ignore", divide="ignore", over="ignore")``, as you should
-    the pricing calls, or the warning fails the test.
+    discount factors can only fall from 1 (their value today), so the factors are checked
+    starting from a 1: a rise (a bill's one and only flow above 1 counts), a value of 0
+    or less, or a non-finite value means the curve can't be used for this bond: every
+    cell priced on it should be ``nan``.
     """
     dates = [flow.payment_date for flow in remaining_leg(bond, as_of).flows]
-    factors = curve.discount_factors(dates)
+    factors = np.concatenate(([1.0], curve.discount_factors(dates)))
     return bool(
         np.isfinite(factors).all() and (factors > 0.0).all() and (np.diff(factors) <= 0.0).all()
     )
+
+
+@contextmanager
+def floating_point_errors(seen: list[str]) -> Iterator[None]:
+    """Done for you. Inside the block, numpy's floating-point errors go into ``seen``.
+
+    Instead of a warning (which fails the tests), each division by zero, overflow,
+    underflow or invalid operation appends its name to ``seen``. Use one list per curve:
+
+        errors_today: list[str] = []
+        with floating_point_errors(errors_today):
+            today_curve = par_curve(today)
+
+    and price on that curve inside ``with floating_point_errors(errors_today):`` too. A
+    curve whose list is not empty at the end is broken for every tenor. numpy's own
+    settings are back as they were when the block ends.
+    """
+
+    def record(kind: str, _flag: int) -> None:
+        seen.append(kind)
+
+    with np.errstate(all="call", call=record):
+        yield
 
 
 def day_returns(today: TreasuryDay, tomorrow: TreasuryDay) -> DayReturns:
@@ -132,9 +157,11 @@ def day_returns(today: TreasuryDay, tomorrow: TreasuryDay) -> DayReturns:
     5. Return ``DayReturns(total=..., carry_roll=..., rates=..., funding=..., dv01=...)``,
        each series a tuple of eight floats in ``UNIVERSE`` order.
 
-    Edge cases (the tests marked ``edge``): wrap the curve building and pricing in
-    ``np.errstate(...)`` and use ``curve_is_sound``. If today's or tomorrow's curve is
-    unsound for a bond, its total and rates are ``nan``; if today's or the "same" curve is,
-    its carry_roll and rates are ``nan``; if today's is, its dv01 is ``nan`` too.
+    Edge cases (the tests marked ``edge``): build each curve, and price on it, inside
+    ``floating_point_errors`` with that curve's own list, and call ``curve_is_sound`` for
+    each bond on each curve. A curve is unsound for a bond if ``curve_is_sound`` says so,
+    and for every bond if its list of errors is not empty. If today's or tomorrow's curve
+    is unsound for a bond, its total and rates are ``nan``; if today's or the "same" curve
+    is, its carry_roll and rates are ``nan``; if today's is, its dv01 is ``nan`` too.
     """
     raise NotImplementedError("your turn: price today's par bonds on the three curves")

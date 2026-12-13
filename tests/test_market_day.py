@@ -331,23 +331,54 @@ def test_unsound_rolled_curve_gives_nan_not_garbage(impl: MarketImpl) -> None:
     The 3 Yr and 5 Yr par yields are both 8.53 %, so the node forward minus the discrete
     forward on the last interval is -1.4e-17 instead of exactly 0. bondlab then picks
     Hagan-West region 4 with ``eta = g1 / (g1 + g0)`` rounding to exactly 1, and divides
-    by ``(1 - eta)**2 = 0`` (``RuntimeWarning: invalid value`` in ``interpolation.py``).
-    The re-dated curve then prices the 7 Yr and 10 Yr notes at about 10 times par, so
-    their carry would be +378 % and +861 %, with an equal and opposite rates return.
-    Those cells must be ``nan``; ``total`` (curves of the two real days) stays valid.
+    by ``(1 - eta)**2 = 0`` (numpy's "invalid value" in ``interpolation.py``) while it
+    builds the re-dated curve. That curve prices the 7 Yr and 10 Yr notes at about 4.8
+    and 9.6 times par, so their carry would be +378 % and +861 %, with an equal and
+    opposite rates return; its other prices look plausible but come off the same broken
+    fit. A curve that raised a floating-point error while being built or priced is
+    unsound for every bond, so every ``carry_roll`` and ``rates`` cell is ``nan``.
+    ``total`` and ``dv01`` (the curves of the two real days, which raise nothing) stay
+    valid.
     """
     day_1 = _day(date(1990, 3, 1), (0.0808, 0.0819, 0.0821, 0.0853, 0.0853, 0.0853, 0.0862, 0.0859))
     day_2 = _day(date(1990, 3, 2), (0.0802, 0.0817, 0.0822, 0.0848, 0.0850, 0.0850, 0.0857, 0.0854))
     result = impl.day_returns(day_1, day_2)  # a RuntimeWarning would fail the test
-    bad = {UNIVERSE.index(t) for t in UNIVERSE if t.label in ("7 Yr", "10 Yr")}
     for i in range(len(UNIVERSE)):
         assert math.isfinite(result.total[i]), i
         assert abs(result.total[i]) < 0.02, i
         assert math.isfinite(result.dv01[i]), i
         assert result.dv01[i] > 0.0, i
-        if i in bad:
-            assert math.isnan(result.carry_roll[i]), i
-            assert math.isnan(result.rates[i]), i
-        else:
-            assert abs(result.carry_roll[i]) < 0.001, i
-            assert math.isfinite(result.rates[i]), i
+        assert math.isnan(result.carry_roll[i]), i
+        assert math.isnan(result.rates[i]), i
+
+
+@pytest.mark.edge
+def test_numpy_error_handling_is_left_as_it_was(impl: MarketImpl) -> None:
+    """Floating-point errors are caught inside ``day_returns`` only, never switched off."""
+    day_1 = _day(date(1990, 3, 1), (0.0808, 0.0819, 0.0821, 0.0853, 0.0853, 0.0853, 0.0862, 0.0859))
+    day_2 = _day(date(1990, 3, 2), (0.0802, 0.0817, 0.0822, 0.0848, 0.0850, 0.0850, 0.0857, 0.0854))
+    before = (np.geterr(), np.geterrcall())
+    impl.day_returns(day_1, day_2)
+    assert (np.geterr(), np.geterrcall()) == before
+
+
+@pytest.mark.edge
+def test_bill_discounted_above_one_is_nan(impl: MarketImpl) -> None:
+    """A curve that discounts a bill's only flow above 1 is unsound (``curve_is_sound``).
+
+    The Treasury publishes no negative par yield; a 3 Mo yield of -0.1 % is used here only
+    to produce the symptom of the MonotoneConvex defect on a one-flow bill. The 3 Mo pillar
+    is a simple ACT/365 deposit, ``1 / (1 - 0.001 n / 365) > 1`` over its ``n`` days, so
+    the bill's one flow is discounted above 1 (about 1.0002), with no floating-point error
+    raised. With
+    non-negative forwards no discount factor can exceed 1, its value on the curve date, so
+    the check starts the factors from 1: a single flow above 1 fails it. The 3 Mo cells
+    are ``nan``; the other tenors (first flows six months out, discounted below 1) are not.
+    """
+    three_month = UNIVERSE.index(next(t for t in UNIVERSE if t.label == "3 Mo"))
+    levels = (-0.001, *BASE[1:])
+    result = impl.day_returns(_day(MONDAY, levels), _day(TUESDAY, levels))
+    for series in (result.total, result.carry_roll, result.rates, result.dv01):
+        assert math.isnan(series[three_month])
+        assert all(math.isfinite(v) for i, v in enumerate(series) if i != three_month)
+    assert result.funding == pytest.approx(-0.001 / 365, rel=1e-12)

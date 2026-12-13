@@ -166,3 +166,50 @@ def test_extend_drops_empty_days(
     # a run that is only empty days has nothing to build
     with pytest.raises(ValueError, match="no days"):
         build_history((_holiday(date(2026, 12, 7)),))
+
+
+_THREE_MONTH = TENORS["3 Mo"]
+
+
+def _without_three_month(days: Sequence[TreasuryDay], drop: set[int]) -> tuple[TreasuryDay, ...]:
+    """Return ``days`` with the 3 Mo yield removed on the days at the indices in ``drop``."""
+    return tuple(
+        TreasuryDay(day=d.day, yields={t: y for t, y in d.yields.items() if t != _THREE_MONTH})
+        if i in drop
+        else d
+        for i, d in enumerate(days)
+    )
+
+
+def test_missing_three_month_carries_the_last_rate_forward(
+    small_days: Sequence[TreasuryDay],
+) -> None:
+    """Days 2 and 3 have no 3 Mo yield: their cash leg is day 1's rate over their own gap.
+
+    Day 1 is 2026-12-08 (rate y1); day 2 -> 3 is one calendar day, day 3 (Thursday 12-10)
+    -> day 4 (Friday 12-11) one day as well, so both legs are ``y1 / 365``. Day 4 has its
+    own 3 Mo again: ``y4 * 3 / 365`` to Monday 12-14.
+    """
+    history = build_history(_without_three_month(small_days, {2, 3}))
+    y1 = small_days[1].yields[_THREE_MONTH]
+    y4 = small_days[4].yields[_THREE_MONTH]
+    assert history.funding[2] == pytest.approx(y1 / 365, rel=1e-14)
+    assert history.funding[3] == pytest.approx(y1 / 365, rel=1e-14)
+    assert history.funding[4] == pytest.approx(y4 * 3 / 365, rel=1e-14)
+    assert math.isnan(history.funding[-1])
+
+
+def test_missing_three_month_at_the_start_stays_nan(small_days: Sequence[TreasuryDay]) -> None:
+    history = build_history(_without_three_month(small_days, {0}))
+    assert math.isnan(history.funding[0])
+    y1 = small_days[1].yields[_THREE_MONTH]
+    assert history.funding[1] == pytest.approx(y1 / 365, rel=1e-14)
+
+
+@pytest.mark.parametrize("k", [3, 4])
+def test_extend_carries_the_rate_across_the_join(
+    small_days: Sequence[TreasuryDay], assert_same: SameHistory, k: int
+) -> None:
+    """The rate carried into the newer days comes from the stored history (day 1 here)."""
+    days = _without_three_month(small_days, {2, 3})
+    assert_same(extend_history(build_history(days[:k]), days[k:]), build_history(days))

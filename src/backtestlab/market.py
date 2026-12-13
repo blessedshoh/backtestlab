@@ -19,7 +19,8 @@ from __future__ import annotations
 import calendar
 import itertools
 import math
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import date
 
@@ -68,21 +69,41 @@ class DayReturns:
 
 
 def _curve_is_sound(bond: Bond, curve: DiscountCurve, as_of: date) -> bool:
-    """Say whether ``curve`` gives finite, positive, non-increasing factors at the bond's flows.
+    """Say whether ``curve`` gives finite, positive factors at the bond's flows, falling from 1.
 
     bondlab's ``MonotoneConvex`` has a defect on an interval whose end forwards are
     equal up to rounding (two equal neighbouring par yields): a node-forward difference
     of about -1e-17 instead of 0 selects Hagan-West region 4, where
     ``eta = g1 / (g1 + g0)`` rounds to exactly 1 and ``(1 - eta)**2`` is 0, giving
     ``0 / 0`` at the end of the interval. The curve then returns discount factors above
-    1 (or nan) there. With non-negative forwards the discount factors cannot increase,
-    so a rise, a non-positive value or a non-finite one marks the curve as unusable.
+    1 (or nan) there. With non-negative forwards the discount factors cannot increase
+    from 1, their value on the curve's date, so the factors are checked from a leading
+    1: a rise (including a first factor above 1, which a bill's single flow would
+    otherwise hide), a non-positive value or a non-finite one marks the curve as unusable.
+    ``day_returns`` also treats any floating-point error raised while building or pricing
+    a curve as unsound (``_floating_point_errors``).
     """
     dates = [flow.payment_date for flow in remaining_leg(bond, as_of).flows]
-    factors = curve.discount_factors(dates)
+    factors = np.concatenate(([1.0], curve.discount_factors(dates)))
     return bool(
         np.isfinite(factors).all() and (factors > 0.0).all() and (np.diff(factors) <= 0.0).all()
     )
+
+
+@contextmanager
+def _floating_point_errors(seen: list[str]) -> Iterator[None]:
+    """Record numpy floating-point errors raised inside the block in ``seen``, not warn.
+
+    Every kind (divide by zero, overflow, underflow, invalid) is passed to a local
+    handler that appends its name; ``np.errstate`` restores the caller's settings and
+    handler on exit, so nothing is silenced outside the block.
+    """
+
+    def record(kind: str, _flag: int) -> None:
+        seen.append(kind)
+
+    with np.errstate(all="call", call=record):
+        yield
 
 
 def _month_end_after(day: date, months: int) -> date:
@@ -236,6 +257,70 @@ def par_curve(day: TreasuryDay) -> DiscountCurve:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _Priced:
+    """One tenor's prices on today's, tomorrow's and the re-dated curve, and its DV01.
+
+    ``sound`` says whether each of the three curves passed ``_curve_is_sound`` for the
+    bond; ``dv01`` is the fraction of the price per bp, ``nan`` if not known.
+    """
+
+    p0: float
+    p1: float
+    p_roll: float
+    sound: tuple[bool, bool, bool]
+    dv01: float
+
+
+def _price(
+    bond: Bond,
+    issue: date,
+    tomorrow: date,
+    curves: tuple[DiscountCurve, DiscountCurve, DiscountCurve],
+    errors: tuple[list[str], list[str], list[str]],
+) -> _Priced:
+    """Price ``bond`` on today's, tomorrow's and the re-dated curve, recording errors."""
+    curve_0, curve_1, curve_same = curves
+    with _floating_point_errors(errors[0]):
+        p0 = dirty_price_from_curve(bond, curve_0, issue)
+        sound_0 = _curve_is_sound(bond, curve_0, issue)
+    with _floating_point_errors(errors[1]):
+        p1 = dirty_price_from_curve(bond, curve_1, tomorrow)
+        sound_1 = _curve_is_sound(bond, curve_1, tomorrow)
+    with _floating_point_errors(errors[2]):
+        p_roll = dirty_price_from_curve(bond, curve_same, tomorrow)
+        sound_same = _curve_is_sound(bond, curve_same, tomorrow)
+    # The bumped curves are curves of their own: an error there loses the DV01 only.
+    errors_bump: list[str] = []
+    with _floating_point_errors(errors_bump):
+        bp = curve_dv01(bond_curve_pricer(bond, issue), curve_0) / p0 if sound_0 else math.nan
+    return _Priced(
+        p0=p0,
+        p1=p1,
+        p_roll=p_roll,
+        sound=(sound_0, sound_1, sound_same),
+        dv01=math.nan if errors_bump else bp,
+    )
+
+
+def _cells(cell: _Priced | None, clean: tuple[bool, bool, bool]) -> tuple[float, ...]:
+    """Return ``(total, carry_roll, rates, dv01)`` of one tenor; ``nan`` where unusable.
+
+    A curve is usable for the bond when it passed ``_curve_is_sound`` for it and raised no
+    floating-point error (``clean``); ``None`` is a tenor missing on either day.
+    """
+    if cell is None:
+        return (math.nan,) * 4
+    sound_0, sound_1, sound_same = (a and b for a, b in zip(cell.sound, clean, strict=True))
+    has_total = sound_0 and sound_1
+    has_carry = sound_0 and sound_same
+    whole = cell.p1 / cell.p0 - 1.0 if has_total else math.nan
+    roll = cell.p_roll / cell.p0 - 1.0 if has_carry else math.nan
+    rates = whole - roll if has_total and has_carry else math.nan
+    bp = cell.dv01 if sound_0 else math.nan
+    return whole, roll, rates, bp if math.isfinite(bp) and bp > 0.0 else math.nan
+
+
 def day_returns(today: TreasuryDay, tomorrow: TreasuryDay) -> DayReturns:
     r"""Return the return of each universe tenor from the close of ``today`` to ``tomorrow``.
 
@@ -254,10 +339,13 @@ def day_returns(today: TreasuryDay, tomorrow: TreasuryDay) -> DayReturns:
     simple ACT/365 rate (as bondlab reads a bill). The roll is the unchanged curve one
     day older, so it includes accrual and roll-down.
 
-    A curve whose discount factors at the bond's flows are not finite, positive and
-    non-increasing is unusable (``_curve_is_sound``: a bondlab ``MonotoneConvex`` defect);
-    the cells that need it are ``nan``: all of ``total`` and ``rates`` for the day's
-    curve, ``carry_roll`` and ``rates`` for the re-dated one.
+    A curve is unusable for a bond when its discount factors at the bond's flows are not
+    finite, positive and non-increasing from 1 (``_curve_is_sound``: a bondlab
+    ``MonotoneConvex`` defect), and for every bond when numpy raised any floating-point
+    error while it was built or priced (the errors are recorded per curve inside this
+    function, not silenced). The cells that need an unusable curve are ``nan``: ``total``
+    and ``rates`` for today's or tomorrow's, ``carry_roll`` and ``rates`` for today's or
+    the re-dated one, ``dv01`` for today's (or when its bumped curves raise).
 
     Raises
     ------
@@ -275,51 +363,40 @@ def day_returns(today: TreasuryDay, tomorrow: TreasuryDay) -> DayReturns:
         msg = f"tomorrow ({tomorrow.day}) must be after today ({today.day})"
         raise ValueError(msg)
     same = TreasuryDay(day=tomorrow.day, yields=today.yields)
-    # Scoped, not global: see ``_curve_is_sound`` for the bondlab 0/0 this guards against.
-    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
+    # One error list per curve: any floating-point error while building or pricing on a
+    # curve makes it unsound for every bond (see ``_curve_is_sound``).
+    errors_0: list[str] = []
+    errors_1: list[str] = []
+    with _floating_point_errors(errors_0):
         curve_0 = par_curve(today)
+    with _floating_point_errors(errors_1):
         curve_1 = par_curve(tomorrow)
-        # Unchanged yields: the re-dated curve has the very inputs of tomorrow's, so the
-        # bootstrap would return the same curve; reuse it (a third of the cost of a day).
-        curve_same = curve_1 if tomorrow.yields == today.yields else par_curve(same)
+    # Unchanged yields: the re-dated curve has the very inputs of tomorrow's, so the
+    # bootstrap would return the same curve; reuse it (a third of the cost of a day).
+    if tomorrow.yields == today.yields:
+        curve_same, errors_same = curve_1, errors_1
+    else:
+        errors_same = []
+        with _floating_point_errors(errors_same):
+            curve_same = par_curve(same)
 
-    total: list[float] = []
-    carry: list[float] = []
-    rates: list[float] = []
-    dv01: list[float] = []
-    for tenor in UNIVERSE:
-        if tenor not in today.yields or tenor not in tomorrow.yields:
-            for series in (total, carry, rates, dv01):
-                series.append(math.nan)
-            continue
-        issue = today.day
-        bond = par_instrument(tenor, issue, today.yields[tenor])
-        # The warning is silenced for these pricing calls only: the curves are checked
-        # right after (``_curve_is_sound``) and the affected cells become nan.
-        with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
-            p0 = dirty_price_from_curve(bond, curve_0, issue)
-            p1 = dirty_price_from_curve(bond, curve_1, tomorrow.day)
-            p_roll = dirty_price_from_curve(bond, curve_same, tomorrow.day)
-            sound_0 = _curve_is_sound(bond, curve_0, issue)
-            sound_1 = _curve_is_sound(bond, curve_1, tomorrow.day)
-            sound_same = _curve_is_sound(bond, curve_same, tomorrow.day)
-            bp = curve_dv01(bond_curve_pricer(bond, issue), curve_0) / p0 if sound_0 else math.nan
-        has_total = sound_0 and sound_1
-        has_carry = sound_0 and sound_same
-        total.append(p1 / p0 - 1.0 if has_total else math.nan)
-        carry.append(p_roll / p0 - 1.0 if has_carry else math.nan)
-        rates.append((p1 / p0 - 1.0) - (p_roll / p0 - 1.0) if has_total and has_carry else math.nan)
-        dv01.append(bp if math.isfinite(bp) and bp > 0.0 else math.nan)
+    curves = (curve_0, curve_1, curve_same)
+    errors = (errors_0, errors_1, errors_same)
+    priced = [
+        _price(
+            par_instrument(t, today.day, today.yields[t]), today.day, tomorrow.day, curves, errors
+        )
+        if t in today.yields and t in tomorrow.yields
+        else None
+        for t in UNIVERSE
+    ]
+    clean = (not errors_0, not errors_1, not errors_same)
+    cells = [_cells(cell, clean) for cell in priced]
+    total, carry, rates, dv01 = (tuple(c[k] for c in cells) for k in range(4))
 
     short = today.yields.get(_FUNDING_TENOR)
     funding = math.nan if short is None else short * (tomorrow.day - today.day).days / _DAYS_IN_YEAR
-    return DayReturns(
-        total=tuple(total),
-        carry_roll=tuple(carry),
-        rates=tuple(rates),
-        funding=funding,
-        dv01=tuple(dv01),
-    )
+    return DayReturns(total=total, carry_roll=carry, rates=rates, funding=funding, dv01=dv01)
 
 
 SOURCE = "U.S. Department of the Treasury, Daily Treasury Par Yield Curve Rates"
@@ -336,8 +413,10 @@ class MarketHistory:
 
     Row *d* of ``total``, ``carry_roll``, ``rates`` and ``dv01`` (and entry *d* of
     ``funding``) is :math:`r(d)`, the return from the close of day *d* to the close of day
-    *d+1*; the last row is ``nan`` because tomorrow is unknown. ``yields`` is the par yield
-    of the day in percent (decimal times 100), ``nan`` where not published. All arrays are
+    *d+1*; the last row is ``nan`` because tomorrow is unknown. ``funding`` on a day
+    without a 3 Mo yield carries the last one forward (see ``build_history``). ``yields`` is
+    the par yield of the day in percent (decimal times 100), ``nan`` where not published.
+    All arrays are
     float64, ``D x 8`` in universe order, except ``funding`` which is ``(D,)``. Equality is
     identity: compare the arrays with ``numpy.testing.assert_array_equal``.
     """
@@ -387,18 +466,31 @@ def _day_from_row(day: date, row: Matrix) -> TreasuryDay:
     )
 
 
-def _returns(days: Sequence[TreasuryDay]) -> tuple[Matrix, Matrix, Matrix, Matrix, Matrix]:
-    """Compute the returns of each consecutive pair, plus a trailing ``nan`` row."""
+def _returns(
+    days: Sequence[TreasuryDay], carried: float = math.nan
+) -> tuple[Matrix, Matrix, Matrix, Matrix, Matrix]:
+    """Compute the returns of each consecutive pair, plus a trailing ``nan`` row.
+
+    ``funding`` follows the carry-forward convention of ``build_history``; ``carried`` is
+    the 3 Mo yield (decimal) of the latest day before ``days[0]`` that has one (``nan``:
+    none).
+    """
     n = len(days)
     out = [np.full((n, len(UNIVERSE)), np.nan) for _ in _FIELDS]
     funding = np.full(n, np.nan)
+    rate = carried
     for d in range(n - 1):
         result = day_returns(days[d], days[d + 1])
         for matrix, values in zip(
             out, (result.total, result.carry_roll, result.rates, result.dv01), strict=True
         ):
             matrix[d] = values
-        funding[d] = result.funding
+        short = days[d].yields.get(_FUNDING_TENOR)
+        if short is not None:
+            rate = short
+            funding[d] = result.funding
+        else:
+            funding[d] = rate * (days[d + 1].day - days[d].day).days / _DAYS_IN_YEAR
     return out[0], out[1], out[2], out[3], funding
 
 
@@ -426,6 +518,13 @@ def build_history(days: Sequence[TreasuryDay]) -> MarketHistory:
     tenors, so the pillar set of the curve never changes between days. Then, with
     :math:`r(d)` = ``day_returns(days[d], days[d+1])``, row *d* of each matrix is
     :math:`r(d)` and the last row is ``nan``.
+
+    Funding on a day with no 3 Mo yield (a modelling convention, last observation carried
+    forward): the most recent earlier day's 3 Mo yield :math:`y_{3m,e}`, known at the close
+    of day *d*, over day *d*'s own calendar gap,
+    :math:`f_d = y_{3m,e}\,(t_{d+1} - t_d)/365`; ``nan`` only when no earlier day has one
+    (the start of the history). A day without a 3 Mo yield so keeps its P/L, with the cash
+    leg at the last known rate (the backtest drops a day whose funding is ``nan``).
 
     Raises
     ------
@@ -464,7 +563,8 @@ def extend_history(history: MarketHistory, newer: Sequence[TreasuryDay]) -> Mark
     Days without a universe yield are dropped, as in ``build_history``. The old last row
     was ``nan`` (tomorrow was unknown); it is recomputed from the stored last-day yields
     and the first newer day, and the new rows follow. The stored yields are the percent
-    values ``build_history`` priced from, so nothing drifts.
+    values ``build_history`` priced from, so nothing drifts; the 3 Mo yield carried into
+    the new rows (``build_history``'s funding convention) is read from them too.
 
     Raises
     ------
@@ -490,7 +590,10 @@ def extend_history(history: MarketHistory, newer: Sequence[TreasuryDay]) -> Mark
         _day_from_row(history.days[-1], history.yields[-1]),
         *(_day_from_row(d.day, row) for d, row in zip(newer, new_yields, strict=True)),
     ]
-    total, carry_roll, rates, dv01, funding = _returns(tail)
+    earlier = history.yields[:-1, UNIVERSE.index(_FUNDING_TENOR)]
+    known = np.flatnonzero(~np.isnan(earlier))
+    carried = float(earlier[known[-1]]) / _PERCENT if known.size else math.nan
+    total, carry_roll, rates, dv01, funding = _returns(tail, carried)
     return MarketHistory(
         days=(*history.days, *(d.day for d in newer)),
         yields=np.vstack([history.yields, new_yields]),
