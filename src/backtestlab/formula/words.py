@@ -3,9 +3,11 @@
 Numbers read as written, a field reads as its ``description``, a call fills its operator's
 ``words`` template, and the arithmetic and comparison signs read as words (see ``_BINARY``).
 An operand that is itself a sum, difference, product or quotient is put in
-parentheses wherever the sentence would otherwise regroup, and so is a call whose wording
-contains a comma ("... where ..., otherwise ...", "..., from 0 to 1"), which would otherwise
-read as swallowing the other side of the sign. A comparison reads as a clause;
+parentheses wherever the sentence would otherwise regroup. So is every call (and a minus
+in front of a call) that is an operand of a sign: a template's words may begin or end with
+its own text ("the 20-day average of {0}", "{0} measured in ... average"), so unbracketed
+it would run on into the other side. A call anywhere else (alone, an argument, after a
+minus) is not bracketed. A comparison reads as a clause;
 as the argument of a call (other than the condition of ``if``) it reads "(whether ...)",
 so that the call's own words cannot be read into it. A window of 1 reads in the singular.
 
@@ -51,8 +53,8 @@ def _level(node: BinOp) -> int:
 def _operand(child: Node, parent: BinOp, *, right: bool) -> str:
     """Wording of one side of a binary operation, parenthesised if it would regroup."""
     text = in_words(child)
-    if isinstance(child, Call) and "," in _OPERATOR_WORDS[child.name]:
-        return f"({text})"  # wording with a comma would swallow the sign's other side
+    if isinstance(child, Call) or (isinstance(child, Neg) and isinstance(child.operand, Call)):
+        return f"({text})"  # a template's text runs on at either edge; bracket it whole
     if isinstance(child, BinOp):
         if child.op not in _ARITHMETIC:
             return f"({text})"  # a comparison inside any operation

@@ -35,6 +35,36 @@ from backtestlab.formula.words import in_words
             "yield + rank(carry)",
             "the yield plus (the rank of the carry across maturities, from 0 to 1)",
         ),
+        # a call that is an operand of a sign is bracketed, whichever edge its wording
+        # runs on at; a call alone is not
+        ("ts_mean(carry, 20)", "the 20-day average of the carry"),
+        ("ts_mean(carry, 20) + yield", "(the 20-day average of the carry) plus the yield"),
+        ("yield + ts_mean(carry, 20)", "the yield plus (the 20-day average of the carry)"),
+        (
+            "ts_zscore(carry, 250) * yield",
+            "(the carry measured in standard deviations from its 250-day average) times the yield",
+        ),
+        (
+            "yield * ts_zscore(carry, 250)",
+            "the yield times (the carry measured in standard deviations from its 250-day average)",
+        ),
+        (
+            "ts_mean(carry, 20) < ts_std(yield, 60)",
+            (
+                "(the 20-day average of the carry) is less than"
+                " (the 60-day standard deviation of the yield)"
+            ),
+        ),
+        # a minus in front of a call is bracketed as one operand too
+        (
+            "-ts_zscore(yield, 250) * carry",
+            (
+                "(minus the yield measured in standard deviations from its 250-day average)"
+                " times the carry"
+            ),
+        ),
+        ("carry * -ts_mean(yield, 5)", "the carry times (minus the 5-day average of the yield)"),
+        ("-(yield + carry)", "minus (the yield plus the carry)"),
         ("2.5", "2.5"),
         ("yield / y10 * 2", "the yield divided by the 10-year yield times 2"),
         ("yield - (y2 - y5)", "the yield minus (the 2-year yield minus the 5-year yield)"),
