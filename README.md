@@ -6,8 +6,8 @@ tests it on every trading day since 1990: positions in eight constant-maturity p
 dollar P/L split into carry and rate moves, hedges against the curve's level and slope, and the
 usual metrics. Nothing can see the future.
 
-Stage 1 of 3: the library core. The luck tests (bootstrap, random strategies, deflated Sharpe,
-parameter sensitivity) come in stage 2; an API and a website in stage 3.
+Stage 2 of 3: the library core and the luck tests (bootstrap, random strategies, deflated Sharpe,
+parameter sensitivity) with a plain verdict. An API and a website come in stage 3.
 
 ## Why
 
@@ -15,8 +15,7 @@ parameter sensitivity) come in stage 2; an API and a website in stage 3.
   good-looking backtests are wrong, and having the tool catch it. Every number it prints should
   be explainable, and reproducible from the library in a notebook.
 - **Luck must not look like skill.** A rule that worked in one history out of a hundred, or
-  was the best of two hundred tries, should be reported as such. Stage 2 adds the tests that
-  say so.
+  was the best of two hundred tries, should be reported as such. The luck tests say so.
 - **Learning while building.** Each idea gets a walkthrough notebook and an exercise, the
   maths first, then the code, then the checks.
 - **Rates first,** because the Treasury's daily par yield curve is clean, free and public
@@ -31,7 +30,7 @@ parameter sensitivity) come in stage 2; an API and a website in stage 3.
 | `scripts/build_history.py` | Downloads the Treasury's yearly files and builds or tops up `history.npz`. The only code that touches the network. |
 | `tests/` | What "correct" means. Run with `pytest`. |
 | `walkthroughs/` | One notebook per topic: the maths first, then the code, then the checks. |
-| `exercises/` | Blank versions of three core functions, checked by the engine's own tests. |
+| `exercises/` | Blank versions of core functions, one exercise per walkthrough, checked by the engine's own tests. |
 
 | Module | What it does |
 |---|---|
@@ -45,15 +44,20 @@ parameter sensitivity) come in stage 2; an API and a website in stage 3.
 | `factors.py` | Level, slope and curvature from a trailing 250-day PCA, refitted monthly |
 | `hedge.py`, `sizing.py` | Removing parallel (and slope) exposure, then scaling to a $10,000 per bp book |
 | `backtest.py` | The backtest loop: delay, positions, daily P/L by part, costs |
-| `metrics.py` | Sharpe, drawdown, turnover, P/L by year and by part, in sample and out of sample |
+| `metrics.py` | Sharpe, drawdown, turnover, P/L by year and by part, in sample and out of sample, from the first live day |
+| `luck/bootstrap.py` | The stationary bootstrap of the daily P/L, with the Politis-White block length |
+| `luck/shifts.py` | Random strategies: the strategy's own positions, circularly shifted by a year or more |
+| `luck/deflated.py` | The deflated Sharpe ratio for the number of tries, with skew and kurtosis |
+| `luck/sensitivity.py` | The in-sample Sharpe as each of the first three numbers goes from half to double |
+| `luck/verdict.py`, `luck/report.py` | The verdict's fixed rules, and `luck_report`, which runs every luck test for one set of settings |
 
 | Walkthrough | Exercise |
 |---|---|
 | `01_data_and_returns.ipynb`: the Treasury data, one day's return, carry versus rates, DV01, timing | `exercises/returns.py` |
 | `02_formula_parser.ipynb`: tokens, grammar, recursive descent, errors and limits, no lookahead | `exercises/parser.py` |
 | `03_backtest_and_traps.ipynb`: hedging, sizing, P/L by hand, and lookahead bugs shown on purpose | `exercises/backtest.py` |
-
-Walkthroughs 04 and 05 (the luck tests) will follow in stage 2.
+| `04_bootstrap_and_random_strategies.ipynb`: one history as one draw, i.i.d. against block resampling, the block-length rule, circularly shifted strategies | `exercises/bootstrap.py` |
+| `05_deflated_sharpe_and_sensitivity.ipynb`: the best-of-N trap, skew and kurtosis, plateaus and spikes, the verdict | `exercises/deflated.py` |
 
 ## How it is checked
 
@@ -66,6 +70,10 @@ Walkthroughs 04 and 05 (the luck tests) will follow in stage 2.
 - Hedged books have no factor exposure; sized books hold exactly $10,000 per bp.
 - The backtest's timing on a six-day market worked by hand: delay 1 earns the day after next,
   delay 0 the next day.
+- The luck tests: the block length against the AR(1) closed form and a series worked by hand;
+  the deflated Sharpe against the worked example of Bailey and López de Prado (2014); on pure
+  noise, the best of 10 tries passes it about as rarely as a closed form predicts; a planted
+  signal is detected, and a book with perfect foresight beats its shifted copies.
 
 ## Run it
 

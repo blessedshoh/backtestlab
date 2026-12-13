@@ -14,6 +14,8 @@ NOTEBOOKS = (
     "01_data_and_returns.ipynb",
     "02_formula_parser.ipynb",
     "03_backtest_and_traps.ipynb",
+    "04_bootstrap_and_random_strategies.ipynb",
+    "05_deflated_sharpe_and_sensitivity.ipynb",
 )
 CELL_TIMEOUT_SECONDS = 900
 
