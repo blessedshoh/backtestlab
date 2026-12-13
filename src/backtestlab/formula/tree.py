@@ -6,9 +6,12 @@ References
    and Tools*, 2nd ed., sec. 2.2 and 4.1: abstract syntax trees for expression grammars.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Literal
+
+from backtestlab.formula.language import OPERATORS
 
 BinOpName = Literal["+", "-", "*", "/", "<", ">", "<=", ">=", "==", "!="]
 
@@ -134,3 +137,54 @@ def numbers(node: Node) -> tuple[Number, ...]:
     if isinstance(node, BinOp):
         return numbers(node.left) + numbers(node.right)
     return ()
+
+
+_WINDOW_SLOTS = {op.name: tuple(kind == "window" for kind in op.args) for op in OPERATORS}
+
+
+def window_ordinals(tree: Node) -> frozenset[int]:
+    """Return the ordinals of the numeric literals that sit directly in a window argument.
+
+    A literal is a window when it is itself the argument of an operator whose argument kind
+    is ``"window"``; a literal inside a series argument (``delta(yield, 5) * 2``, the 2) is
+    a constant, not a window.
+    """
+    if isinstance(tree, Call):
+        slots = _WINDOW_SLOTS.get(tree.name, ())
+        found: set[int] = set()
+        for i, arg in enumerate(tree.args):
+            if isinstance(arg, Number) and i < len(slots) and slots[i]:
+                found.add(arg.ordinal)
+            else:
+                found |= window_ordinals(arg)
+        return frozenset(found)
+    if isinstance(tree, Neg):
+        return window_ordinals(tree.operand)
+    if isinstance(tree, BinOp):
+        return window_ordinals(tree.left) | window_ordinals(tree.right)
+    return frozenset()
+
+
+def replace_numbers(tree: Node, values: Mapping[int, float]) -> Node:
+    """Return a new tree in which the literals named by ordinal take the given values.
+
+    Every other node, and every literal whose ordinal is not a key, is unchanged. The
+    result is not re-checked here: print it with ``to_text`` and ``parse`` the text to
+    apply the parser's limits.
+    """
+    if isinstance(tree, Number):
+        if tree.ordinal in values:
+            return Number(values[tree.ordinal], tree.start, tree.ordinal)
+        return tree
+    if isinstance(tree, Call):
+        return Call(tree.name, tuple(replace_numbers(a, values) for a in tree.args), tree.start)
+    if isinstance(tree, Neg):
+        return Neg(replace_numbers(tree.operand, values), tree.start)
+    if isinstance(tree, BinOp):
+        return BinOp(
+            tree.op,
+            replace_numbers(tree.left, values),
+            replace_numbers(tree.right, values),
+            tree.start,
+        )
+    return tree

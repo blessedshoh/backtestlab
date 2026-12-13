@@ -19,6 +19,7 @@ from backtestlab.luck.deflated import (
     expected_max_sharpe,
     probabilistic_sharpe,
 )
+from backtestlab.luck.sensitivity import Sensitivity, SensitivityLine, sensitivity
 from backtestlab.luck.shifts import ShiftResult, random_shifts
 
 __all__ = [
@@ -26,6 +27,8 @@ __all__ = [
     "BootstrapResult",
     "DeflatedSharpe",
     "Percentiles",
+    "Sensitivity",
+    "SensitivityLine",
     "ShiftResult",
     "bootstrap",
     "deflated_sharpe",
@@ -33,5 +36,6 @@ __all__ = [
     "optimal_block_length",
     "probabilistic_sharpe",
     "random_shifts",
+    "sensitivity",
     "stationary_indices",
 ]

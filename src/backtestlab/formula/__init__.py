@@ -12,7 +12,9 @@ from backtestlab.formula.tree import (
     Ref,
     node_count,
     numbers,
+    replace_numbers,
     to_text,
+    window_ordinals,
 )
 from backtestlab.formula.words import in_words
 
@@ -33,5 +35,7 @@ __all__ = [
     "node_count",
     "numbers",
     "parse",
+    "replace_numbers",
     "to_text",
+    "window_ordinals",
 ]
