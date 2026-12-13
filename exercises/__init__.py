@@ -1,1 +1,1 @@
-"""Exercises: blank versions of three core functions, checked by the engine's own tests."""
+"""Exercises: five sets of blank core functions, checked by the engine's own tests."""
