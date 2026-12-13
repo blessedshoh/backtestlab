@@ -13,16 +13,17 @@ from numpy.typing import NDArray
 
 Array = NDArray[np.float64]
 
-_FLAT = 1e-12
-
 
 def size(hedged: Array, book_dv01: float = 10_000.0) -> Array:
-    r"""Scale each row so its gross DV01 equals the book; flat rows stay zero.
+    r"""Scale each row so its gross DV01 equals the book; only all-zero rows stay flat.
 
     .. math:: w'_i = B \, \frac{w_i}{\sum_j |w_j|}, \qquad \sum_i |w'_i| = B
 
-    with :math:`B` = ``book_dv01`` (dollars per bp). A row with :math:`\sum_j |w_j| <
-    10^{-12}` is returned as zeros. Hedge first, then size: scaling after hedging keeps the
+    with :math:`B` = ``book_dv01`` (dollars per bp), computed on :math:`w / \max_j |w_j|`
+    so that the result is the same for :math:`w` and :math:`c\,w` (any :math:`c > 0`) and
+    nothing overflows near the float limit. A row is flat (zeros) only when every entry is
+    exactly 0; deciding that a small row is noise is ``hedge``'s job, relative to the row,
+    never an absolute cut here. Hedge first, then size: scaling after hedging keeps the
     hedge exact and the gross exactly the book (Fabozzi [1] for DV01 as the unit).
 
     Raises
@@ -42,8 +43,10 @@ def size(hedged: Array, book_dv01: float = 10_000.0) -> Array:
     if bad:
         msg = f"hedged has {bad} non-finite entries; hedge the raw values first"
         raise ValueError(msg)
-    gross = np.abs(hedged).sum(axis=1)
-    active = gross >= _FLAT
+    peak = np.abs(hedged).max(axis=1, initial=0.0)
+    active = peak > 0.0
+    unit = hedged / np.where(active, peak, 1.0)[:, None]
+    gross = np.abs(unit).sum(axis=1)
     scale = np.where(active, book_dv01 / np.where(active, gross, 1.0), 0.0)
-    out: Array = hedged * scale[:, None]
+    out: Array = unit * scale[:, None]
     return out

@@ -9,6 +9,9 @@ References
    *Journal of Fixed Income* 1(1), 54-61.
 .. [2] Strang, G., *Linear Algebra and Its Applications*, 4th ed., Thomson, 2006, §3.3
    (projection onto a column space: :math:`P = B(B^\top B)^{-1}B^\top`).
+.. [3] Higham, N. J., *Accuracy and Stability of Numerical Algorithms*, 2nd ed., SIAM,
+   2002, ch. 4 (rounding error of a sum) and ch. 20 (least squares by the normal
+   equations: the error grows with :math:`\kappa(B^\top B)`).
 """
 
 from __future__ import annotations
@@ -26,7 +29,11 @@ Array = NDArray[np.float64]
 
 _MIN_MATURITIES: dict[str, int] = {"parallel": 2, "parallel_slope": 3}
 _PROJECTED_FACTORS = 2  # level and slope
-_SINGULAR = 1e-12
+# kappa(B^T B) above this: the level and slope loadings are too close to parallel over the
+# row's finite cells to separate, and the row is flat (see ``hedge``).
+_MAX_CONDITION = 1e6
+# A hedged row with |out|_1 <= _NO_VIEW * |v|_1 is rounding, not a view (see ``hedge``).
+_NO_VIEW = 1e-9
 _RAW_NDIM = 2
 
 
@@ -76,8 +83,11 @@ def _parallel_slope(values: Array, finite: Array, loadings: Array) -> Array:
     )
     basis = np.where(usable[:, None, None], basis, 0.0)
     gram = basis @ basis.transpose(0, 2, 1)  # B^T B in the loadings-as-rows layout
-    det = np.linalg.det(gram)
-    usable &= np.abs(det) > _SINGULAR
+    # Eigenvalues of the symmetric 2 x 2 Gram matrix: half-trace -/+ the root.
+    half = (gram[:, 0, 0] + gram[:, 1, 1]) / 2.0
+    det = gram[:, 0, 0] * gram[:, 1, 1] - gram[:, 0, 1] * gram[:, 1, 0]
+    root = np.sqrt(np.maximum(half * half - det, 0.0))
+    usable &= (half - root) * _MAX_CONDITION > half + root
     gram = np.where(usable[:, None, None], gram, np.eye(_PROJECTED_FACTORS))
     exposure = np.einsum("dkm,dm->dk", basis, values)
     coefficients = np.linalg.solve(gram, exposure[:, :, None])[:, :, 0]
@@ -89,21 +99,38 @@ def _parallel_slope(values: Array, finite: Array, loadings: Array) -> Array:
 def hedge(
     raw: Array, mode: HedgeMode, factors: TrailingFactors | None, labels: tuple[str, ...]
 ) -> Array:
-    r"""Return the raw values with parallel (and slope) exposure removed, row by row.
+    r"""Return each row's values, in units of its largest, with parallel (and slope) removed.
 
     Per row, only the finite cells take part; the others are 0 in and 0 out. With
-    :math:`w` the finite raw values, :math:`m` their count and :math:`B` the
-    :math:`m \times 2` matrix whose columns are the level and slope loadings of those cells:
+    :math:`v = w / \max_i |w_i|` the finite raw values divided by the largest of them in
+    absolute value (so the hedge is scale-free and cannot overflow), :math:`m` their count
+    and :math:`B` the :math:`m \times 2` matrix whose columns are the level and slope
+    loadings of those cells:
 
     .. math::
-        \text{none: } w, \qquad
-        \text{parallel: } w - \bar w, \qquad
-        \text{parallel\_slope: } w - B (B^\top B)^{-1} B^\top w
+        \text{none: } v, \qquad
+        \text{parallel: } v - \bar v, \qquad
+        \text{parallel\_slope: } v - B (B^\top B)^{-1} B^\top v
 
     so ``parallel`` rows sum to zero and ``parallel_slope`` rows are orthogonal to both
-    loadings (Strang [2]; level and slope after Litterman and Scheinkman [1]). A row is
-    flat when it has too few finite cells (fewer than 2 for ``parallel``, 3 for
-    ``parallel_slope``) or when its loadings are ``nan`` (before the first fit).
+    loadings (Strang [2]; level and slope after Litterman and Scheinkman [1]). The result
+    is a direction, not a size: ``size`` scales it to the book.
+
+    A row is flat (all 0) when it has too few finite cells (fewer than 2 for ``parallel``,
+    3 for ``parallel_slope``), when its loadings are ``nan`` (before the first fit) or
+    their Gram matrix has a condition number :math:`\kappa(B^\top B) > 10^6` (level and
+    slope not separable over those cells), and when what the hedge leaves is rounding:
+    :math:`\lVert \text{out} \rVert_1 \le \tau \lVert v \rVert_1` with
+    :math:`\tau = 10^{-9}`. The constant comes from float64 rounding (Higham [3]), with
+    :math:`u = 2^{-53}`, :math:`m \le 8` and :math:`1 \le \lVert v \rVert_1 \le m`: the
+    mean of ``parallel`` is off by at most :math:`\gamma_{m-1} \lVert v \rVert_1 / m`
+    and each subtraction by :math:`u |\text{out}_i|`, so its output by at most
+    :math:`(m + 3) u \lVert v \rVert_1 \approx 1.2 \times 10^{-15} \lVert v \rVert_1`;
+    the projection solved by the normal equations is off by about
+    :math:`m u \kappa(B^\top B) \lVert v \rVert_1 \le 8 \cdot 2^{-53} \cdot 10^6
+    \approx 0.9 \times 10^{-9} \lVert v \rVert_1`. Below :math:`\tau` the hedged row
+    cannot be told from rounding, so it is no view: a formula equal across maturities
+    (or lying in the span of the loadings) never trades a full book of noise.
 
     Parameters
     ----------
@@ -127,12 +154,20 @@ def hedge(
     ----------
     .. [1] Litterman and Scheinkman (1991), *Journal of Fixed Income* 1(1), 54-61.
     .. [2] Strang, *Linear Algebra and Its Applications*, 4th ed., §3.3.
+    .. [3] Higham, *Accuracy and Stability of Numerical Algorithms*, 2nd ed., ch. 4, 20.
     """
     _check(raw, mode, factors, labels)
     finite = np.isfinite(raw)
     values: Array = np.where(finite, raw, 0.0)
+    peak = np.abs(values).max(axis=1, initial=0.0)
+    values = values / np.where(peak > 0.0, peak, 1.0)[:, None]
+    out: Array
     if mode == "none":
-        return values
-    if mode == "parallel" or factors is None:
-        return _parallel(values, finite)
-    return _parallel_slope(values, finite, factors.loadings)
+        out = values
+    elif mode == "parallel" or factors is None:
+        out = _parallel(values, finite)
+    else:
+        out = _parallel_slope(values, finite, factors.loadings)
+    noise = np.abs(out).sum(axis=1) <= _NO_VIEW * np.abs(values).sum(axis=1)
+    out[noise] = 0.0
+    return out

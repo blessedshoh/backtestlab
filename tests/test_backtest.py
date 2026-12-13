@@ -17,6 +17,7 @@ from backtestlab.hedge import HedgeMode
 from backtestlab.market import MarketHistory
 from backtestlab.metrics import metrics
 from backtestlab.storage import bundled_history
+from backtestlab.universe import UNIVERSE
 
 # 1 on day 2 only: the 10 Yr yield fell 0.04 on day 2 (4.54 -> 4.50) and is below 4.505.
 DAY_TWO = "(delta(yield, 1) < -0.035) * (yield < 4.505)"
@@ -210,6 +211,59 @@ def test_parallel_hedge_nets_to_zero(impl: BacktestImpl, small_market: MarketHis
         small_market, _settings("rank(carry)", ("2 Yr", "5 Yr", "10 Yr"), hedge="parallel")
     )
     np.testing.assert_allclose(result.positions.sum(axis=1), 0.0, atol=1e-9)
+
+
+_THREE = ("2 Yr", "5 Yr", "10 Yr")
+_HUGE = "1" + "0" * 200  # 1e200, written out: formulas have no exponents
+
+
+@pytest.mark.parametrize(
+    "formula", ["3119002.7", "y10 * 0 + 7535377.6", "ts_sum(maturity * 0 + 4092582.2, 2)"]
+)
+def test_formula_equal_across_maturities_is_flat_after_a_parallel_hedge(
+    impl: BacktestImpl, small_market: MarketHistory, formula: str
+) -> None:
+    """The same value in every maturity has no view once the level is hedged: no trade."""
+    result = impl.run(small_market, _settings(formula, _THREE, hedge="parallel", cost_bp=0.5))
+    np.testing.assert_array_equal(result.positions, 0.0)
+    np.testing.assert_array_equal(result.pnl[:-1], 0.0)
+
+
+@pytest.mark.parametrize("hedge", ["none", "parallel"])
+def test_scaling_a_formula_leaves_the_book_unchanged(
+    impl: BacktestImpl, small_market: MarketHistory, hedge: HedgeMode
+) -> None:
+    """``f`` and ``c f`` (``c > 0``) give the same positions: sizing is relative."""
+    base = impl.run(small_market, _settings("delta(yield, 1)", _THREE, hedge=hedge, delay=0))
+    assert np.abs(base.positions).sum() > 0.0
+    for scale in ("0.0000000000001", "10000000000000", "1" + "0" * 300):
+        scaled = impl.run(
+            small_market,
+            _settings(f"delta(yield, 1) * {scale}", _THREE, hedge=hedge, delay=0),
+        )
+        np.testing.assert_allclose(scaled.positions, base.positions, rtol=1e-12, atol=1e-9)
+
+
+@pytest.mark.parametrize("hedge", ["none", "parallel"])
+def test_formula_near_the_float_limit_trades_like_the_plain_one(
+    impl: BacktestImpl, small_market: MarketHistory, hedge: HedgeMode
+) -> None:
+    """``yield * 1e307`` is finite (about 4.5e307) but eight of them overflow a plain sum."""
+    every = tuple(t.label for t in UNIVERSE)
+    plain = impl.run(small_market, _settings("yield", every, hedge=hedge))
+    near = impl.run(small_market, _settings("yield * 1" + "0" * 307, every, hedge=hedge))
+    assert np.abs(plain.positions).sum() > 0.0
+    np.testing.assert_allclose(near.positions, plain.positions, rtol=1e-12, atol=1e-9)
+
+
+@pytest.mark.parametrize("hedge", ["none", "parallel"])
+def test_formula_beyond_float_range_is_flat_not_an_error(
+    impl: BacktestImpl, small_market: MarketHistory, hedge: HedgeMode
+) -> None:
+    """``yield * 1e200 * 1e200`` overflows to infinity: no view on any day, and no error."""
+    result = impl.run(small_market, _settings(f"yield * {_HUGE} * {_HUGE}", _THREE, hedge=hedge))
+    np.testing.assert_array_equal(result.positions, 0.0)
+    assert np.isfinite(result.pnl[:-1]).all()
 
 
 def test_end_to_end_long_ten_year_earns_carry(impl: BacktestImpl) -> None:
