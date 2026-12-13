@@ -12,11 +12,14 @@ from backtestlab.luck.bootstrap import (
     optimal_block_length,
     stationary_indices,
 )
+from backtestlab.luck.shifts import ShiftResult, random_shifts
 
 __all__ = [
     "BootstrapResult",
     "Percentiles",
+    "ShiftResult",
     "bootstrap",
     "optimal_block_length",
+    "random_shifts",
     "stationary_indices",
 ]
