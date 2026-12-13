@@ -78,8 +78,8 @@ def test_parallel_of_a_broadcast_row_is_exactly_flat(value: float) -> None:
     np.testing.assert_array_equal(hedge(raw, "parallel", None, _LABELS8), 0.0)
 
 
-def test_rounding_residue_of_the_hedge_is_flat() -> None:
-    """A row whose hedged part is rounding (below 1e-9 of the row) is flat, not a view.
+def test_rounding_residue_of_the_slope_hedge_is_flat() -> None:
+    """A ``parallel_slope`` row whose hedged part is rounding (below 1e-9 of it) is flat.
 
     Each row of ``raw`` is ``a + b * loading`` exactly in the span of the level and slope
     loadings, plus a residual of relative size ``r``. The projection leaves
@@ -97,6 +97,62 @@ def test_rounding_residue_of_the_hedge_is_flat() -> None:
     out = hedge(raw, "parallel_slope", factors, _LABELS8[:5])
     np.testing.assert_array_equal(out[0], 0.0)
     assert np.abs(out[1]).sum() > 0.0
+
+
+def _parallel_residue(r: float) -> NDArray[np.float64]:
+    """Hedge ``300 (1 + r, 1 - r, 1, 1, 1)`` ``parallel``.
+
+    In units of its largest, ``v`` is about ``(1, 1 - 2r, 1 - r, 1 - r, 1 - r)``, and
+    ``v - mean(v)`` about ``r (1, -1, 0, 0, 0)``: the hedged part is
+    ``|out|_1 / |v|_1`` = ``2r / 5`` of the row.
+    """
+    raw = 300.0 * np.array([[1.0 + r, 1.0 - r, 1.0, 1.0, 1.0]])
+    return hedge(raw, "parallel", None, _LABELS8[:5])
+
+
+def test_rounding_residue_of_the_parallel_hedge_is_flat() -> None:
+    """``r = 1e-14``: the hedged part, 4e-15 of the row, is below 1e-13: flat."""
+    np.testing.assert_array_equal(_parallel_residue(1e-14), 0.0)
+
+
+@pytest.mark.parametrize("r", [1e-11, 1e-6])
+def test_a_small_parallel_spread_is_a_view(r: float) -> None:
+    """A spread above ``parallel``'s 1e-13 of the row is kept, pointing at ``(1, -1, 0, 0, 0)``.
+
+    ``r = 1e-11`` is 4e-12 of the row: a view under ``parallel``, though it is below the
+    ``parallel_slope`` threshold of 1e-9.
+    """
+    out = _parallel_residue(r)
+    np.testing.assert_allclose(out / np.abs(out).sum(), [[0.5, -0.5, 0, 0, 0]], atol=1e-3)
+
+
+def test_parallel_keeps_a_small_spread_on_a_large_level() -> None:
+    """``(1, 2, 4) + 1e9`` hedged ``parallel`` points the way ``(1, 2, 4)`` does.
+
+    Exactly, ``v - mean(v)`` is ``(-4/3, -1/3, 5/3) / (1e9 + 4)``, so ``|out|_1`` is
+    ``10/3 / (1e9 + 4)``, about 3.3e-9 of ``|v|_1`` = 3: far above rounding. Rounding
+    moves ``out`` by at most ``(m + 3) u |v|_1`` = ``6 * 2**-53 * 3``, about 2e-15, so the
+    direction ``out / |out|_1`` = ``(-0.4, -0.1, 0.5)`` is off by at most about 6e-7.
+    """
+    raw = np.array([[1.0, 2.0, 4.0]]) + 1e9
+    out = hedge(raw, "parallel", None, _LABELS8[:3])
+    np.testing.assert_allclose(out / np.abs(out).sum(), [[-0.4, -0.1, 0.5]], atol=1e-6)
+
+
+def test_slope_hedge_keeps_the_curvature_of_a_broadcast_row() -> None:
+    """A row equal across maturities is not in the span of the loadings: it is a view.
+
+    With orthonormal loadings ``q1``, ``q2`` the projection is ``q1 q1^T + q2 q2^T``, so
+    the row ``1`` (already in units of its largest) leaves
+    ``1 - q1 (q1 . 1) - q2 (q2 . 1)``, which is not 0 unless ``1`` lies in their span.
+    """
+    factors = _orthonormal_factors(1, 5)
+    q1, q2, _ = factors.loadings[0]
+    ones = np.ones(5)
+    expected = ones - q1 * (q1 @ ones) - q2 * (q2 @ ones)
+    assert np.abs(expected).sum() > 1e-3
+    out = hedge(np.full((1, 5), 7.5), "parallel_slope", factors, _LABELS8[:5])
+    np.testing.assert_allclose(out[0], expected, atol=1e-14)
 
 
 def test_parallel_slope_singular_gram_is_flat() -> None:

@@ -264,6 +264,23 @@ def test_formula_equal_across_maturities_is_flat_after_a_parallel_hedge(
     np.testing.assert_array_equal(result.pnl[:-1], 0.0)
 
 
+def test_a_large_level_does_not_hide_the_spread_from_a_parallel_hedge(
+    impl: BacktestImpl, small_market: MarketHistory
+) -> None:
+    """``yield + 1000000000`` hedged ``parallel`` trades like ``yield``.
+
+    The level cancels in the hedge; what is left is the spread across maturities. Adding
+    1e9 stores each yield to within half a unit in the last place of 1e9 (``2**-24``,
+    about 6e-8), so each demeaned cell is off by at most about 2.4e-7 against spreads
+    ``sum |y - mean y|`` of at least 0.2 (percent) across the 2, 5 and 10 Yr here. Sizing
+    turns that into at most ``10000 * 2 * 3 * 2.4e-7 / 0.2``, about $0.07 per bp.
+    """
+    plain = impl.run(small_market, _settings("yield", _THREE, hedge="parallel"))
+    level = impl.run(small_market, _settings("yield + 1000000000", _THREE, hedge="parallel"))
+    assert np.abs(plain.positions).sum() > 0.0
+    np.testing.assert_allclose(level.positions, plain.positions, rtol=0.0, atol=0.1)
+
+
 @pytest.mark.parametrize("hedge", ["none", "parallel"])
 def test_scaling_a_formula_leaves_the_book_unchanged(
     impl: BacktestImpl, small_market: MarketHistory, hedge: HedgeMode

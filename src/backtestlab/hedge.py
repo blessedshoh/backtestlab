@@ -32,8 +32,10 @@ _PROJECTED_FACTORS = 2  # level and slope
 # kappa(B^T B) above this: the level and slope loadings are too close to parallel over the
 # row's finite cells to separate, and the row is flat (see ``hedge``).
 _MAX_CONDITION = 1e6
-# A hedged row with |out|_1 <= _NO_VIEW * |v|_1 is rounding, not a view (see ``hedge``).
-_NO_VIEW = 1e-9
+# A hedged row with |out|_1 <= tau * |v|_1 is rounding, not a view; tau per mode is about
+# 100 times that mode's float64 rounding bound (see ``hedge``). ``none`` changes nothing,
+# so it has no threshold.
+_NO_VIEW: dict[str, float] = {"none": 0.0, "parallel": 1e-13, "parallel_slope": 1e-9}
 _RAW_NDIM = 2
 
 
@@ -120,17 +122,35 @@ def hedge(
     3 for ``parallel_slope``), when its loadings are ``nan`` (before the first fit) or
     their Gram matrix has a condition number :math:`\kappa(B^\top B) > 10^6` (level and
     slope not separable over those cells), and when what the hedge leaves is rounding:
-    :math:`\lVert \text{out} \rVert_1 \le \tau \lVert v \rVert_1` with
-    :math:`\tau = 10^{-9}`. The constant comes from float64 rounding (Higham [3]), with
-    :math:`u = 2^{-53}`, :math:`m \le 8` and :math:`1 \le \lVert v \rVert_1 \le m`: the
-    mean of ``parallel`` is off by at most :math:`\gamma_{m-1} \lVert v \rVert_1 / m`
-    and each subtraction by :math:`u |\text{out}_i|`, so its output by at most
-    :math:`(m + 3) u \lVert v \rVert_1 \approx 1.2 \times 10^{-15} \lVert v \rVert_1`;
-    the projection solved by the normal equations is off by about
-    :math:`m u \kappa(B^\top B) \lVert v \rVert_1 \le 8 \cdot 2^{-53} \cdot 10^6
-    \approx 0.9 \times 10^{-9} \lVert v \rVert_1`. Below :math:`\tau` the hedged row
-    cannot be told from rounding, so it is no view: a formula equal across maturities
-    (or lying in the span of the loadings) never trades a full book of noise.
+    :math:`\lVert \text{out} \rVert_1 \le \tau \lVert v \rVert_1`, with :math:`\tau` set
+    per mode from that mode's float64 rounding (Higham [3]). With :math:`u = 2^{-53}`,
+    :math:`m \le 8` finite cells and :math:`1 \le \lVert v \rVert_1 \le m`:
+
+    * ``parallel``, :math:`\tau = 10^{-13}`. Dividing by the peak moves :math:`v` by at
+      most :math:`u \lVert v \rVert_1`; the mean is off by at most
+      :math:`(\gamma_{m-1} + u) \lVert v \rVert_1 / m`, which every one of the :math:`m`
+      cells inherits; each subtraction adds :math:`u |\text{out}_i|`, with
+      :math:`\lVert \text{out} \rVert_1 \le 2 \lVert v \rVert_1`. In all, at most
+      :math:`(m + 3) u \lVert v \rVert_1 \approx 1.2 \times 10^{-15} \lVert v \rVert_1`;
+      :math:`\tau` is about 80 times that.
+    * ``parallel_slope``, :math:`\tau = 10^{-9}`. The projection, solved by the normal
+      equations, is off by about :math:`m u \kappa(B^\top B) \lVert v \rVert_1 \le 8
+      \cdot 2^{-53} \cdot 10^6 \approx 0.9 \times 10^{-9} \lVert v \rVert_1`, above the
+      ``parallel`` terms; :math:`\tau` is just above it (the condition cap makes it hold).
+    * ``none``: no threshold; the row is its own view, flat only if it is all 0.
+
+    Below its mode's :math:`\tau` a hedged row cannot be told from rounding, so it is no
+    view; above it, it is a view, sized to the full book however small it is next to the
+    row. So, per mode:
+
+    * ``parallel``: a formula equal across maturities (or differing by less than about
+      :math:`10^{-13}` of itself) is exactly flat.
+    * ``parallel_slope``: a row is flat when it lies, to within :math:`10^{-9}` of itself,
+      in the span of the level and slope loadings. A formula equal across maturities
+      does **not**, in general: the level loading is not the same in every maturity, so
+      the all-ones row leaves a real residual (a curvature-like direction, a few percent
+      of the row on Treasury loadings), and that residual trades at full size. This is
+      kept (R31): it is what the hedge asks for, not rounding.
 
     Parameters
     ----------
@@ -168,6 +188,6 @@ def hedge(
         out = _parallel(values, finite)
     else:
         out = _parallel_slope(values, finite, factors.loadings)
-    noise = np.abs(out).sum(axis=1) <= _NO_VIEW * np.abs(values).sum(axis=1)
+    noise = np.abs(out).sum(axis=1) <= _NO_VIEW[mode] * np.abs(values).sum(axis=1)
     out[noise] = 0.0
     return out
