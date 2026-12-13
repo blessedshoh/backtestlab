@@ -12,14 +12,26 @@ from backtestlab.luck.bootstrap import (
     optimal_block_length,
     stationary_indices,
 )
+from backtestlab.luck.deflated import (
+    Attempts,
+    DeflatedSharpe,
+    deflated_sharpe,
+    expected_max_sharpe,
+    probabilistic_sharpe,
+)
 from backtestlab.luck.shifts import ShiftResult, random_shifts
 
 __all__ = [
+    "Attempts",
     "BootstrapResult",
+    "DeflatedSharpe",
     "Percentiles",
     "ShiftResult",
     "bootstrap",
+    "deflated_sharpe",
+    "expected_max_sharpe",
     "optimal_block_length",
+    "probabilistic_sharpe",
     "random_shifts",
     "stationary_indices",
 ]

@@ -22,6 +22,7 @@ ENGINE: dict[str, ModuleType] = {
     "test_backtest": backtest,
     # The package re-exports a function named `bootstrap`, so take the submodule by name.
     "test_bootstrap_core": importlib.import_module("backtestlab.luck.bootstrap"),
+    "test_deflated_core": importlib.import_module("backtestlab.luck.deflated"),
 }
 
 
