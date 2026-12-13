@@ -1,6 +1,8 @@
 """Attempts, the deflated Sharpe of a P/L series, and its behaviour on noise and signal."""
 
 import math
+from fractions import Fraction
+from statistics import NormalDist
 from typing import cast
 
 import numpy as np
@@ -8,6 +10,8 @@ import pytest
 from scipy import stats
 
 from backtestlab.luck.deflated import (
+    MAX_ABS_SHARPE,
+    MAX_COUNT,
     Attempts,
     deflated_sharpe,
     expected_max_sharpe,
@@ -28,23 +32,112 @@ DAILY = math.sqrt(252)
         (3, (math.inf,), "inf"),
         (2, (0.1, 0.2, 0.3), "3 Sharpes for only 2"),
         (5000, (0.1,) * 1001, "1001"),
+        # Data a browser can send (JSON null, a string, an object, true) and sizes past
+        # the bounds; each must be a ValueError naming the value, never TypeError,
+        # OverflowError or an infinite benchmark.
+        (None, (), "None"),
+        (3, (None,), "None"),
+        (3, ("0.5",), "'0.5'"),
+        (3, (True,), "True"),
+        (3, (np.bool_(1),), "True"),
+        (3, {"a": 1}, "dict"),
+        (3, "0.5", "str"),
+        (3, None, "NoneType"),
+        (3, (101.0,), "101.0"),
+        (3, (-100.5,), "-100.5"),
+        (3, (1e200,), "1e\\+200"),
+        (3, (-math.inf,), "-inf"),
+        (3, (10**400,), "an integer of 1329 bits"),
+        (MAX_COUNT + 1, (), "1000001"),
+        (10**400, (), "an integer of 1329 bits"),
     ],
 )
-def test_attempts_validation(count: object, sharpes: tuple[float, ...], text: str) -> None:
+def test_attempts_validation(count: object, sharpes: object, text: str) -> None:
     with pytest.raises(ValueError, match=text):
-        Attempts(cast("int", count), sharpes)  # a browser can send any JSON value
+        Attempts(cast("int", count), cast("tuple[float, ...]", sharpes))  # any JSON value
+
+
+def test_attempts_bounds_themselves_are_allowed() -> None:
+    attempts = Attempts(MAX_COUNT, (MAX_ABS_SHARPE, -MAX_ABS_SHARPE))
+    assert attempts.sharpes == (100.0, -100.0)
+
+
+def test_a_list_of_sharpes_is_stored_as_a_tuple_of_floats() -> None:
+    """A JSON array arrives as a list; it is kept as a hashable tuple of floats."""
+    attempts = Attempts(4, cast("tuple[float, ...]", [1, 0.5, Fraction(1, 4), np.float32(0.5)]))
+    assert attempts.sharpes == (1.0, 0.5, 0.25, 0.5)
+    assert all(type(s) is float for s in attempts.sharpes)
+    assert hash(attempts) == hash(Attempts(4, (1.0, 0.5, 0.25, 0.5)))
+
+
+def test_large_allowed_count_gives_a_finite_benchmark() -> None:
+    """At the largest count the benchmark is finite, from the closed form by hand.
+
+    norm.ppf(1 - 1/N) rounds to ppf(1) = inf once 1/N is below about 1e-16; the upper-tail
+    quantile does not. The bracket here uses the standard library's NormalDist, not scipy.
+    """
+    pnl = np.random.default_rng(1).normal(0.05, 1.0, 1000)
+    attempts = Attempts(MAX_COUNT, (0.2, -0.3, 0.5))
+    result = deflated_sharpe(pnl, attempts)
+    sharpe = float(pnl.mean() / pnl.std(ddof=1)) * DAILY
+    variance = float(np.var([0.2, -0.3, 0.5, sharpe], ddof=1)) / 252
+    n = MAX_COUNT + 1
+    gamma = float(np.euler_gamma)
+    inv = NormalDist().inv_cdf
+    bracket = (1 - gamma) * inv(1 - 1 / n) + gamma * inv(1 - 1 / (n * math.e))
+    assert math.isfinite(result.benchmark)
+    assert result.benchmark == pytest.approx(math.sqrt(variance) * bracket * DAILY, rel=1e-9)
+
+
+@pytest.mark.parametrize("trials", [10**17, 10**100])
+def test_expected_max_stays_finite_for_huge_trials(trials: int) -> None:
+    """For N = 10**17 the bracket is near Phi^-1(1 - 1e-17) = 8.5; 1 - 1/N itself is 1.0."""
+    assert 1 - 1 / trials == 1.0
+    value = expected_max_sharpe(trials, 1.0)
+    assert math.isfinite(value)
+    assert value > 8.0
+
+
+def test_expected_max_rejects_trials_too_large_for_a_float() -> None:
+    with pytest.raises(ValueError, match="trials is too large"):
+        expected_max_sharpe(10**400, 1.0)
 
 
 def test_fewer_than_two_sharpes_is_not_deflated() -> None:
+    """With no earlier tries (count 0) N = 1: the benchmark is 0 and nothing is deflated."""
     pnl = np.random.default_rng(0).normal(0.05, 1.0, 1000)
     result = deflated_sharpe(pnl, Attempts(0, ()))
     assert not result.deflated
     assert result.benchmark == 0.0
     assert result.trials == 1
-    assert result.reason
-    one = deflated_sharpe(pnl, Attempts(4, (0.3,)))
-    assert not one.deflated
-    assert one.trials == 5
+    assert "not deflated" in result.reason
+
+
+@pytest.mark.parametrize("sharpes", [(), (0.3,)])
+def test_unrecorded_tries_deflate_with_noise_variance(sharpes: tuple[float, ...]) -> None:
+    """Ruling R16: 5 earlier tries, fewer than 2 Sharpes recorded: V = 1/T, N = 6.
+
+    By hand from the closed form, with T = 1000 in-sample days:
+    SR_0 = sqrt(1/T) * ((1 - g) Phi^-1(1 - 1/6) + g Phi^-1(1 - 1/(6e))), g the
+    Euler-Mascheroni constant; 1/(6e) = 0.06131, Phi^-1(5/6) = 0.9674 and
+    Phi^-1(0.93869) = 1.5438, so the bracket is 0.4228 * 0.9674 + 0.5772 * 1.5438 = 1.3001
+    and the annual benchmark is 1.3001 * sqrt(252 / 1000) = 0.6527.
+    """
+    days = 1000
+    pnl = np.random.default_rng(0).normal(0.05, 1.0, days)
+    result = deflated_sharpe(pnl, Attempts(5, sharpes))
+    gamma = 0.5772156649015329
+    inv = NormalDist().inv_cdf
+    bracket = (1 - gamma) * inv(1 - 1 / 6) + gamma * inv(1 - 1 / (6 * math.e))
+    assert bracket == pytest.approx(1.3001, abs=1e-4)
+    assert result.deflated
+    assert result.trials == 6
+    assert result.benchmark == pytest.approx(bracket * math.sqrt(252 / days), rel=1e-12)
+    assert result.benchmark == pytest.approx(0.6527, abs=1e-4)
+    assert result.excess_sharpe == pytest.approx(result.sharpe - result.benchmark)
+    assert "fewer than 2 earlier Sharpes" in result.reason
+    assert "assumed from noise" in result.reason
+    assert "T = 1000" in result.reason
 
 
 def test_undefined_sharpe_gives_nan() -> None:
