@@ -30,8 +30,38 @@ class Verdict:
     sentence: str
 
 
+_EXTRA_DIGITS = 6
+"""How many decimals beyond the usual a number may get to show which side of a limit it is."""
+
+
 def _number(x: float) -> str:
     return "undefined" if math.isnan(x) else f"{x:.2f}"
+
+
+def _fixed(x: float, decimals: int, *, percent: bool) -> str:
+    return f"{x:.{decimals}%}" if percent else f"{x:.{decimals}f}"
+
+
+def _decimals(x: float, limit: float, usual: int, *, percent: bool = False) -> int | None:
+    """Return the fewest decimals, from ``usual`` up, at which ``x`` and ``limit`` print apart.
+
+    Rounding is monotone, so printed apart means printed on the right side of the limit.
+    ``usual`` when ``x == limit``; ``None`` when ``usual + 6`` decimals are not enough.
+    """
+    if x == limit:
+        return usual
+    for decimals in range(usual, usual + _EXTRA_DIGITS + 1):
+        a, b = (_fixed(v, decimals, percent=percent) for v in (x, limit))
+        if float(a.rstrip("%")) != float(b.rstrip("%")):
+            return decimals
+    return None
+
+
+def _show(x: float, decimals: int | None, *, percent: bool = False) -> str:
+    """Print ``x`` with ``decimals``; with ``None``, exactly (``repr``, a fraction not a %)."""
+    if decimals is None:
+        return repr(x)
+    return _fixed(x, decimals, percent=percent)
 
 
 def verdict(
@@ -52,56 +82,96 @@ def verdict(
 
     Otherwise "these tests don't point to luck". The deflated p is Bailey and Lopez de
     Prado (2014) [1]_; the thresholds are this library's own conventions, not theirs. When
-    ``deflated.deflated`` is False the p is taken against a benchmark of 0 and the sentence
-    says the Sharpe is not deflated. The verdict says how unlikely the result is under
-    luck and nothing about whether it will pay.
+    ``deflated.deflated`` is False the p is taken against a benchmark of 0, and the text
+    calls it "p (not deflated)" and says the Sharpe is not deflated.
+
+    The text never contradicts the rule: an undefined input is said to be undefined and
+    the check to fail, without a comparison; a number beside its limit gets as many
+    decimals as it needs to print on its side of the limit (0.1009 is "0.101, above the
+    limit 0.100"; a share of 0.896 is "89.6%, below the 90.0% needed"). The verdict says
+    how unlikely the result is under luck and nothing about whether it will pay.
 
     References
     ----------
     .. [1] Bailey and Lopez de Prado (2014), *Journal of Portfolio Management* 40(5),
        94-107.
     """
-    if math.isnan(in_sample_sharpe) or in_sample_sharpe <= 0.0:
-        reason = f"the in-sample Sharpe is {_number(in_sample_sharpe)}, not above 0"
+    sharpe_in = in_sample_sharpe
+    if math.isnan(sharpe_in):
+        reason = "the in-sample Sharpe is undefined"
+        return Verdict(NO_EDGE, (reason,), f"{reason}, so there is no in-sample edge.")
+    if sharpe_in <= 0.0:
+        shown = _show(sharpe_in, _decimals(sharpe_in, 0.0, 2))
+        reason = f"the in-sample Sharpe is {shown}, not above 0"
         return Verdict(NO_EDGE, (reason,), f"{reason}, so there is no in-sample edge.")
 
-    reasons: list[str] = []
-    p = deflated.p_value
-    if math.isnan(p) or p > P_VALUE_MAX:
-        reasons.append(f"deflated p = {_number(p)}, above the limit {P_VALUE_MAX:.2f}")
-    share = share_out_of_sample
-    if math.isnan(share) or share < RANDOM_SHARE_MIN:
-        reasons.append(
-            f"beat {_pct(share)} of random strategies out of sample, "
-            f"below the {RANDOM_SHARE_MIN:.0%} needed"
-        )
-    out = out_of_sample_sharpe
-    if math.isnan(out) or out < in_sample_sharpe * OUT_OF_SAMPLE_RATIO_MIN:
-        reasons.append(
-            f"out-of-sample Sharpe {_number(out)} is below a third of the "
-            f"in-sample {_number(in_sample_sharpe)}"
-        )
+    checks = (
+        _p_check(deflated),
+        _share_check(share_out_of_sample),
+        _ratio_check(sharpe_in, out_of_sample_sharpe),
+    )
+    reasons = tuple(reason for reason, _ in checks if reason)
     label = LUCK if reasons else NOT_LUCK
-    tries = (
-        f"after your {deflated.trials} tries the deflated Sharpe is "
-        f"{_number(deflated.excess_sharpe)} (p = {_number(p)})"
-        if deflated.deflated
-        else f"the Sharpe is not deflated, as too few earlier tries were recorded "
-        f"(p = {_number(p)})"
-    )
-    moved = (
-        f"fell from {_number(in_sample_sharpe)} to {_number(out)} out of sample"
-        if out < in_sample_sharpe
-        else f"went from {_number(in_sample_sharpe)} to {_number(out)} out of sample"
-    )
+    tries, beat, moved = (text for _, text in checks)
+    sentence = f"{beat}; {tries}; {moved}, so {_ending(label)}."
+    return Verdict(label, reasons, sentence)
+
+
+def _p_check(deflated: DeflatedSharpe) -> tuple[str, str]:
+    """Return the p check's reason ("" if it passes) and the sentence's part about tries."""
+    p, name = deflated.p_value, ("deflated p" if deflated.deflated else "p (not deflated)")
+    digits: int | None = 2
+    reason = ""
+    if math.isnan(p):
+        reason = f"{name} is undefined, so this check fails"
+    elif p > P_VALUE_MAX:
+        digits = _decimals(p, P_VALUE_MAX, 2)
+        reason = f"{name} = {_show(p, digits)}, above the limit {_show(P_VALUE_MAX, digits)}"
+    p_text = "p undefined" if math.isnan(p) else f"p = {_show(p, digits)}"
+    if deflated.deflated:
+        return reason, (
+            f"after your {deflated.trials} tries the deflated Sharpe is "
+            f"{_number(deflated.excess_sharpe)} ({p_text})"
+        )
+    return reason, f"the Sharpe is not deflated, as no earlier tries were counted ({p_text})"
+
+
+def _share_check(share: float) -> tuple[str, str]:
+    """Return the random-strategy check's reason ("" if it passes) and its sentence part."""
+    if math.isnan(share):
+        return (
+            "the share of random strategies beaten out of sample is undefined, so this check fails",
+            "the share of random strategies beaten is undefined",
+        )
+    digits: int | None = 0
+    reason = ""
+    if share < RANDOM_SHARE_MIN:
+        digits = _decimals(share, RANDOM_SHARE_MIN, 0, percent=True)
+        reason = (
+            f"beat {_show(share, digits, percent=True)} of random strategies out of "
+            f"sample, below the {_show(RANDOM_SHARE_MIN, digits, percent=True)} needed"
+        )
+    return reason, f"beat {_show(share, digits, percent=True)} of random strategies"
+
+
+def _ratio_check(sharpe_in: float, out: float) -> tuple[str, str]:
+    """Return the out-of-sample check's reason ("" if it passes) and its sentence part."""
     if math.isnan(out):
-        moved = f"the out-of-sample Sharpe is undefined (in-sample {_number(in_sample_sharpe)})"
-    sentence = f"beat {_pct(share)} of random strategies; {tries}; {moved}, so {_ending(label)}."
-    return Verdict(label, tuple(reasons), sentence)
-
-
-def _pct(share: float) -> str:
-    return "an undefined share" if math.isnan(share) else f"{share:.0%}"
+        return (
+            "the out-of-sample Sharpe is undefined, so this check fails",
+            f"the out-of-sample Sharpe is undefined (in-sample {_number(sharpe_in)})",
+        )
+    third = sharpe_in * OUT_OF_SAMPLE_RATIO_MIN
+    digits: int | None = 2
+    reason = ""
+    if out < third:
+        digits = _decimals(out, third, 2)
+        reason = (
+            f"out-of-sample Sharpe {_show(out, digits)} is below a third of the in-sample "
+            f"{_show(sharpe_in, digits)} ({_show(third, digits)})"
+        )
+    verb = "fell" if out < sharpe_in else "went"
+    return reason, (f"{verb} from {_show(sharpe_in, digits)} to {_show(out, digits)} out of sample")
 
 
 def _ending(label: Label) -> str:
