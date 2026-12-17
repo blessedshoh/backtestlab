@@ -47,7 +47,7 @@ from backtestlab.formula.parser import MAX_CHARACTERS, MAX_NODES, MAX_WINDOW, Fo
 from backtestlab.formula.tree import Node, numbers, to_text, window_ordinals
 from backtestlab.formula.words import in_words
 from backtestlab.guide import EXAMPLES, TUTORIAL
-from backtestlab.hedge import _MIN_MATURITIES, HedgeMode
+from backtestlab.hedge import MIN_MATURITIES, HedgeMode
 from backtestlab.luck.bootstrap import MAX_PATHS
 from backtestlab.luck.deflated import Attempts
 from backtestlab.luck.report import luck_report
@@ -93,17 +93,6 @@ _OVERLAP_TOLERANCE = 1e-9
 _ISO_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", re.ASCII)
 _SHOWN = 60  # characters of a rejected value shown in a message
 _HUGE = 10**18  # an integer beyond this is shown by its size, not its digits
-_NAMES = frozenset(f.name for f in FIELDS) | frozenset(o.name for o in OPERATORS)
-# The parser's errors that are about one known field or operator, read from its messages
-# (backtestlab.formula.parser): a function written without arguments, a field written as a
-# function, the wrong number of arguments, and a bad window. Unknown names, syntax and the
-# size limits name nothing.
-_NAMED_ERRORS = (
-    re.compile(r"`(?P<name>\w+)` is a function; "),
-    re.compile(r"`(?P<name>\w+)` is a field, not a function"),
-    re.compile(r"`(?P<name>\w+)` takes [0-9]+ argument"),
-    re.compile(r"the window of `(?P<name>\w+)` must be "),
-)
 
 
 class PayloadError(ValueError):
@@ -327,15 +316,6 @@ def _worked(market: MarketHistory) -> dict[str, object]:
     }
 
 
-def _error_name(error: FormulaError) -> str | None:
-    """Return the known field or operator a parse error is about, or ``None``."""
-    for pattern in _NAMED_ERRORS:
-        match = pattern.match(error.message)
-        if match is not None and match["name"] in _NAMES:
-            return match["name"]
-    return None
-
-
 def _check(
     payload: Mapping[str, object], market: MarketHistory, _deadline: float | None
 ) -> dict[str, object]:
@@ -350,7 +330,7 @@ def _check(
                 "message": error.message,
                 "position": error.position,
                 "suggestion": error.suggestion,
-                "name": _error_name(error),
+                "name": error.name,
             },
             "lastDay": _last_day(market),
         }
@@ -398,7 +378,7 @@ def _hedge(value: object, tenors: tuple[str, ...]) -> HedgeMode:
     text = _string(value, "hedge")
     for mode in _HEDGES:
         if text == mode:
-            needed = _MIN_MATURITIES.get(mode, 0)  # the library's own rule (hedge.py)
+            needed = MIN_MATURITIES.get(mode, 0)  # the library's own rule (hedge.py)
             if len(tenors) < needed:
                 msg = (
                     f"field 'hedge' {mode!r} needs at least {needed} tenors; 'tenors' "

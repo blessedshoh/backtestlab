@@ -59,13 +59,25 @@ class FormulaError(ValueError):
         Zero-based index into the text of the offending character.
     suggestion
         A close valid name, if there is one.
+    name
+        The known field or operator the error is about (a function written without
+        arguments, a field written as a function, the wrong number of arguments, a bad
+        window), or ``None`` for unknown names, syntax and size limits.
     """
 
-    def __init__(self, message: str, position: int, suggestion: str | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        position: int,
+        suggestion: str | None = None,
+        *,
+        name: str | None = None,
+    ) -> None:
         super().__init__(message, position, suggestion)
         self.message = message
         self.position = position
         self.suggestion = suggestion
+        self.name = name
 
     def __str__(self) -> str:
         """Read like ``unknown field `yeild` at 9; did you mean `yield`?``."""
@@ -246,7 +258,7 @@ class _Parser:
             return Ref(name.text, name.start)
         if name.text in _OPERATORS:
             msg = f"`{name.text}` is a function; write it with arguments, as {name.text}(...)"
-            raise FormulaError(msg, name.start)
+            raise FormulaError(msg, name.start, name=name.text)
         msg = f"unknown field `{name.text}`"
         raise FormulaError(msg, name.start, _suggest(name.text, _FIELD_NAMES))
 
@@ -255,7 +267,7 @@ class _Parser:
         if operator is None:
             if name.text in _FIELD_NAMES:
                 msg = f"`{name.text}` is a field, not a function; drop the parentheses"
-                raise FormulaError(msg, name.start)
+                raise FormulaError(msg, name.start, name=name.text)
             msg = f"unknown function `{name.text}`"
             raise FormulaError(msg, name.start, _suggest(name.text, tuple(_OPERATORS)))
         self._enter(name.start)
@@ -282,7 +294,7 @@ class _Parser:
                 f"`{operator.name}` takes {len(operator.args)} argument(s) but got "
                 f"{len(args)}; for example {operator.example}"
             )
-            raise FormulaError(msg, name.start)
+            raise FormulaError(msg, name.start, name=operator.name)
         for kind, arg in zip(operator.args, args, strict=True):
             if kind == "window":
                 self._check_window(operator, arg)
@@ -294,13 +306,13 @@ class _Parser:
                 f"the window of `{operator.name}` must be {bounds}, written as a plain "
                 f"number, not `{to_text(arg)}`"
             )
-            raise FormulaError(msg, arg.start)
+            raise FormulaError(msg, arg.start, name=operator.name)
         if "." in self._literal(arg):
             msg = f"the window of `{operator.name}` must be {bounds}, not {to_text(arg)}"
-            raise FormulaError(msg, arg.start)
+            raise FormulaError(msg, arg.start, name=operator.name)
         if not MIN_WINDOW <= arg.value <= MAX_WINDOW:
             msg = f"the window of `{operator.name}` must be {bounds}, not {to_text(arg)}"
-            raise FormulaError(msg, arg.start)
+            raise FormulaError(msg, arg.start, name=operator.name)
 
     def _literal(self, number: Number) -> str:
         match = _TOKEN.match(self._text, number.start)

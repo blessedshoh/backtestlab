@@ -106,7 +106,7 @@ def sensitivity(
     tree = parse(settings.formula)
     windows = window_ordinals(tree)
     if shared is None:
-        shared = shared_factors(market, settings)
+        shared = shared_factors(market, settings, deadline=deadline)
     lines: list[SensitivityLine] = []
     for number in numbers(tree)[:MAX_NUMBERS]:
         is_window = number.ordinal in windows

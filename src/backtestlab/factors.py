@@ -20,6 +20,7 @@ import numpy as np
 from bondlab.risk.factors import MIN_OBSERVATIONS, YieldHistory, curve_pca
 from numpy.typing import NDArray
 
+from backtestlab.deadline import check_deadline
 from backtestlab.market import MarketHistory
 from backtestlab.universe import UNIVERSE
 
@@ -99,7 +100,11 @@ def _check(columns: tuple[int, ...], window: int) -> None:
 
 
 def trailing_factors(
-    market: MarketHistory, columns: tuple[int, ...], window: int = 250
+    market: MarketHistory,
+    columns: tuple[int, ...],
+    window: int = 250,
+    *,
+    deadline: float | None = None,
 ) -> TrailingFactors:
     r"""Return level, slope and curvature loadings and scores, refitted monthly.
 
@@ -122,6 +127,9 @@ def trailing_factors(
     ValueError
         If ``columns`` is empty, repeated, unsorted or out of range, or ``window`` is below
         ``max(60, 3 * len(columns)) + 1``; the message names the values.
+    RunTimeout
+        If ``deadline`` (a ``time.monotonic()`` instant, or ``None`` for no limit) passes;
+        it is checked before each monthly refit.
 
     References
     ----------
@@ -139,6 +147,7 @@ def trailing_factors(
         day, before = market.days[t], market.days[t - 1] if t else None
         is_refit = before is None or (day.year, day.month) != (before.year, before.month)
         if is_refit and t + 1 >= window:
+            check_deadline(deadline)
             start = t + 1 - window
             block = market.yields[start : t + 1][:, columns]
             if not np.isnan(block).any():

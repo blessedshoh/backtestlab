@@ -109,3 +109,10 @@ from backtestlab.formula.words import in_words
 )
 def test_in_words_examples(formula: str, sentence: str) -> None:
     assert in_words(parse(formula)) == sentence
+
+
+def test_a_double_minus_before_a_call_is_bracketed_whole() -> None:
+    """``--delta(yield, 20) * 2`` doubles the negated negation, not the 20 days."""
+    assert in_words(parse("--delta(yield, 20) * 2")) == (
+        "(minus (minus the change in the yield over the last 20 days)) times 2"
+    )

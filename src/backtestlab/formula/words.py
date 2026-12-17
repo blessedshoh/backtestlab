@@ -50,10 +50,18 @@ def _level(node: BinOp) -> int:
     return 1 if node.op in _ADDITIVE else 2
 
 
+def _negates_a_call(node: Neg) -> bool:
+    """Return whether ``node`` is one or more minuses in front of a call."""
+    inner: Node = node
+    while isinstance(inner, Neg):
+        inner = inner.operand
+    return isinstance(inner, Call)
+
+
 def _operand(child: Node, parent: BinOp, *, right: bool) -> str:
     """Wording of one side of a binary operation, parenthesised if it would regroup."""
     text = in_words(child)
-    if isinstance(child, Call) or (isinstance(child, Neg) and isinstance(child.operand, Call)):
+    if isinstance(child, Call) or (isinstance(child, Neg) and _negates_a_call(child)):
         return f"({text})"  # a template's text runs on at either edge; bracket it whole
     if isinstance(child, BinOp):
         if child.op not in _ARITHMETIC:

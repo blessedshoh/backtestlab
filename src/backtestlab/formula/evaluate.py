@@ -546,7 +546,7 @@ def evaluate_with_factors(
     _check_columns(columns)
     if factors is None:
         if uses_factors(tree):
-            factors = trailing_factors(market, columns)
+            factors = trailing_factors(market, columns, deadline=deadline)
     else:
         expected = (len(market.days), 3, len(columns))
         if factors.loadings.shape != expected or factors.scores.shape != expected[:2]:

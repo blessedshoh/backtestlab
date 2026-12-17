@@ -3,6 +3,7 @@
 import math
 from datetime import date
 
+import numpy as np
 import pytest
 
 from backtestlab import (
@@ -62,8 +63,11 @@ def test_every_example_and_step_runs() -> None:
     ]
     assert len(cases) == 4 + 7
     for name, settings in cases:
-        sharpe = metrics(run(market, settings), None, None).sharpe
+        result = run(market, settings)
+        sharpe = metrics(result, None, None).sharpe
         assert math.isfinite(sharpe), f"{name}: Sharpe is {sharpe}"
+        held = result.positions[np.isfinite(result.positions)]
+        assert np.any(held != 0.0), f"{name} never holds a position"
 
 
 @pytest.mark.parametrize("example", [f.example for f in FIELDS] + [o.example for o in OPERATORS])
@@ -99,6 +103,8 @@ def test_values_follow_the_plan() -> None:
     assert by_id["trend-10y"].tenors == ("10 Yr",)
     assert by_id["curve-2s10s"].tenors == ("2 Yr", "10 Yr")
     assert by_id["butterfly"].hedge == "parallel_slope"
+    # Ruling R4: curvature loads positively on the 5-year, so the belly's sign is flipped.
+    assert by_id["butterfly"].formula == "ts_zscore(curvature, 250) * if(maturity == 5, 2, -1)"
     assert tuple(s.id for s in TUTORIAL) == (
         "long",
         "short",

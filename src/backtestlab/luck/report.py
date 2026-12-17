@@ -78,7 +78,9 @@ def luck_report(
     seeds, shift_int = children[:3], children[3]
 
     check_deadline(deadline)
-    shared = shared_factors(market, settings)  # fitted once, for the run and 27 variants
+    shared = shared_factors(
+        market, settings, deadline=deadline
+    )  # fitted once, for the run and 27 variants
     result = run_shared(market, settings, shared, deadline=deadline)
     summary = split_metrics(result)
     start = live_start(result.positions)

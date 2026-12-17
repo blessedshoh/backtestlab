@@ -173,7 +173,9 @@ def _factor_needs(
     return uses_factors(tree), in_hedge
 
 
-def shared_factors(market: MarketHistory, settings: BacktestSettings) -> SharedFactors:
+def shared_factors(
+    market: MarketHistory, settings: BacktestSettings, *, deadline: float | None = None
+) -> SharedFactors:
     """Fit the trailing factors that ``run(market, settings)`` would fit, once.
 
     They are fitted when the formula names ``level``, ``slope`` or ``curvature``, or the
@@ -185,10 +187,13 @@ def shared_factors(market: MarketHistory, settings: BacktestSettings) -> SharedF
     ------
     FormulaError
         If the formula text does not parse.
+    RunTimeout
+        If ``deadline`` (a ``time.monotonic()`` instant) passes during the fit.
     """
     columns = select(settings.tenors)
     in_formula, in_hedge = _factor_needs(parse(settings.formula), settings, columns)
-    factors = trailing_factors(market, columns) if in_formula or in_hedge else None
+    fit = in_formula or in_hedge
+    factors = trailing_factors(market, columns, deadline=deadline) if fit else None
     return SharedFactors(market, columns, factors)
 
 
@@ -237,11 +242,12 @@ def _run(
     tree = parse(settings.formula)
     in_formula, in_hedge = _factor_needs(tree, settings, columns)
     if factors is None and (in_formula or in_hedge):
-        factors = trailing_factors(market, columns)
+        factors = trailing_factors(market, columns, deadline=deadline)
     raw = evaluate_with_factors(
         tree, market, columns, factors if in_formula else None, deadline=deadline
     )
     target = size(hedge(raw, settings.hedge, factors if in_hedge else None, labels), BOOK_DV01)
+    check_deadline(deadline)
     held = _shift(target, settings.delay)
 
     pnl, carry_part, rates_part, funding_part, cost_part = pnl_parts(

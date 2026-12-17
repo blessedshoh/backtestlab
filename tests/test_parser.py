@@ -157,3 +157,22 @@ def test_comparison_does_not_chain() -> None:
 
 def test_depth_limit_applies_to_calls() -> None:
     assert err("abs(" * 60 + "1" + ")" * 60).position == 200
+
+
+@pytest.mark.parametrize(
+    ("text", "name"),
+    [
+        ("delta + 1", "delta"),
+        ("yield(1)", "yield"),
+        ("delta(yield)", "delta"),
+        ("delta(yield, 0)", "delta"),
+        ("delta(yield, 2.5)", "delta"),
+        ("delta(yield, carry)", "delta"),
+        ("yeild", None),
+        ("1 +", None),
+    ],
+)
+def test_an_error_names_the_field_or_operator_it_is_about(text: str, name: str | None) -> None:
+    with pytest.raises(FormulaError) as caught:
+        parse(text)
+    assert caught.value.name == name

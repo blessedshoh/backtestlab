@@ -16,6 +16,8 @@ References
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Literal, get_args
 
 import numpy as np
@@ -27,7 +29,8 @@ HedgeMode = Literal["none", "parallel", "parallel_slope"]
 
 Array = NDArray[np.float64]
 
-_MIN_MATURITIES: dict[str, int] = {"parallel": 2, "parallel_slope": 3}
+# The fewest selected maturities each hedge needs; a row with fewer finite cells is flat.
+MIN_MATURITIES: Mapping[str, int] = MappingProxyType({"parallel": 2, "parallel_slope": 3})
 _PROJECTED_FACTORS = 2  # level and slope
 # kappa(B^T B) above this: the level and slope loadings are too close to parallel over the
 # row's finite cells to separate, and the row is flat (see ``hedge``).
@@ -50,7 +53,7 @@ def _check(
             f"labels has {len(labels)} entries but raw has shape {raw.shape} (one label per column)"
         )
         raise ValueError(msg)
-    needed = _MIN_MATURITIES.get(mode, 0)
+    needed = MIN_MATURITIES.get(mode, 0)
     if len(labels) < needed:
         shown = ", ".join(labels) if labels else "none"
         msg = f"hedge {mode!r} needs at least {needed} maturities; {len(labels)} selected: {shown}"
@@ -73,14 +76,14 @@ def _parallel(values: Array, finite: Array) -> Array:
     count = finite.sum(axis=1)
     mean = values.sum(axis=1) / np.maximum(count, 1)
     out: Array = np.where(finite, values - mean[:, None], 0.0)
-    out[count < _MIN_MATURITIES["parallel"]] = 0.0
+    out[count < MIN_MATURITIES["parallel"]] = 0.0
     return out
 
 
 def _parallel_slope(values: Array, finite: Array, loadings: Array) -> Array:
     """Project each row off its PC1 and PC2 loadings, restricted to the finite cells."""
     basis = np.where(finite[:, None, :], loadings[:, :_PROJECTED_FACTORS, :], 0.0)
-    usable = (finite.sum(axis=1) >= _MIN_MATURITIES["parallel_slope"]) & ~np.isnan(basis).any(
+    usable = (finite.sum(axis=1) >= MIN_MATURITIES["parallel_slope"]) & ~np.isnan(basis).any(
         axis=(1, 2)
     )
     basis = np.where(usable[:, None, None], basis, 0.0)

@@ -9,6 +9,7 @@ import pytest
 from backtestlab import RunTimeout, bundled_history
 from backtestlab.backtest import BacktestSettings, run, run_shared, shared_factors
 from backtestlab.deadline import check_deadline
+from backtestlab.factors import trailing_factors
 from backtestlab.formula.evaluate import evaluate
 from backtestlab.formula.parser import parse
 from backtestlab.luck import Attempts, bootstrap, luck_report, random_shifts, sensitivity
@@ -133,3 +134,19 @@ def test_luck_report_hands_the_deadline_on(market: MarketHistory) -> None:
             shared_factors(market, _settings()),
             deadline=time.monotonic() - 1.0,
         )
+
+
+def test_a_deadline_passed_during_the_factor_fit_stops_the_fit(market: MarketHistory) -> None:
+    """The fit checks the deadline before each monthly refit, so it does not run to its end.
+
+    A deadline already past stops it at the first refit; the full fit of all months, which
+    takes far longer than one refit, is the bound it is compared with.
+    """
+    columns = (3, 5, 7)
+    began = time.monotonic()
+    trailing_factors(market, columns)
+    full = time.monotonic() - began
+    began = time.monotonic()
+    with pytest.raises(RunTimeout):
+        trailing_factors(market, columns, deadline=began - 1.0)
+    assert time.monotonic() - began < full / 10
