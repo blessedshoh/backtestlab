@@ -177,6 +177,9 @@ handle("check", {"formula": "-delta( yield ,20)"}, market)
   `PayloadError`, naming the key and the value. So does a `run` formula that does not parse.
   `costBp` runs from 0 to 10 and `delay` is 0 or 1. A `null` in `attempts.sharpes` is a try
   whose Sharpe was undefined: it counts in `count` but has no value.
+- `handle(..., deadline=t)` bounds a `run`: `t` is a `time.monotonic()` instant. Past it, the
+  run stops within about one operator's time and raises `RunTimeout`, which is not a
+  `PayloadError`. With no deadline the answer is unchanged.
 - `top_up(market, body)` reads the bonds site's `/history.json` body (`tenors`, `days` and
   percent `yields`, `null` where a tenor was not published) and appends the days after the
   last stored day.
