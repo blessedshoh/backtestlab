@@ -24,6 +24,7 @@ import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 from numpy.typing import NDArray
 
+from backtestlab.deadline import check_deadline
 from backtestlab.factors import TrailingFactors, trailing_factors
 from backtestlab.formula.tree import BinOp, Call, Neg, Node, Number, Ref
 from backtestlab.market import MarketHistory
@@ -53,6 +54,7 @@ class _Context:
     market: MarketHistory
     columns: tuple[int, ...]
     factors: TrailingFactors | None
+    deadline: float | None = None
 
 
 def _clean(a: Array) -> Array:
@@ -452,6 +454,7 @@ def _call(node: Call, ctx: _Context) -> Array:
 
 
 def _walk(node: Node, ctx: _Context) -> Array:
+    check_deadline(ctx.deadline)  # before every node, so an overrun is one operator's time
     if isinstance(node, Number):
         return np.full((len(ctx.market.days), len(ctx.columns)), node.value)
     if isinstance(node, Ref):
@@ -465,7 +468,13 @@ def _walk(node: Node, ctx: _Context) -> Array:
     return _clean(out)
 
 
-def evaluate(tree: Node, market: MarketHistory, columns: tuple[int, ...]) -> Array:
+def evaluate(
+    tree: Node,
+    market: MarketHistory,
+    columns: tuple[int, ...],
+    *,
+    deadline: float | None = None,
+) -> Array:
     r"""Evaluate ``tree`` on ``market`` for the selected ``columns``: a ``D x len(columns)`` array.
 
     Row *t* uses data up to day *t* only. Fields (per column): ``yield`` in percent;
@@ -485,10 +494,15 @@ def evaluate(tree: Node, market: MarketHistory, columns: tuple[int, ...]) -> Arr
     when all values are equal. Comparisons give 1.0 or 0.0. Division by zero and any
     non-finite result are ``nan``.
 
+    ``deadline`` is an optional ``time.monotonic()`` instant, checked before every node
+    (see :mod:`backtestlab.deadline`); ``None`` checks nothing and changes no number.
+
     Raises
     ------
     ValueError
         If ``columns`` is empty, repeated, unsorted or outside the universe.
+    RunTimeout
+        If ``deadline`` passes before the last node is evaluated.
 
     References
     ----------
@@ -496,7 +510,7 @@ def evaluate(tree: Node, market: MarketHistory, columns: tuple[int, ...]) -> Arr
        cross-sectional operators.
     .. [2] Kendall and Gibbons, *Rank Correlation Methods*, 5th ed.: mid-ranks.
     """
-    return evaluate_with_factors(tree, market, columns, None)
+    return evaluate_with_factors(tree, market, columns, None, deadline=deadline)
 
 
 def uses_factors(tree: Node) -> bool:
@@ -505,7 +519,12 @@ def uses_factors(tree: Node) -> bool:
 
 
 def evaluate_with_factors(
-    tree: Node, market: MarketHistory, columns: tuple[int, ...], factors: TrailingFactors | None
+    tree: Node,
+    market: MarketHistory,
+    columns: tuple[int, ...],
+    factors: TrailingFactors | None,
+    *,
+    deadline: float | None = None,
 ) -> Array:
     """Return :func:`evaluate` of ``tree``, reading factor fields from ``factors`` if given.
 
@@ -520,6 +539,9 @@ def evaluate_with_factors(
         If ``columns`` is empty, repeated, unsorted or outside the universe, or if
         ``factors`` does not have one row per day and one loading per column (naming both
         shapes).
+    RunTimeout
+        If ``deadline`` (a ``time.monotonic()`` instant, or ``None`` for no limit) passes
+        before the last node is evaluated.
     """
     _check_columns(columns)
     if factors is None:
@@ -535,4 +557,4 @@ def evaluate_with_factors(
             )
             raise ValueError(msg)
     with np.errstate(all="ignore"):
-        return _walk(tree, _Context(market, columns, factors))
+        return _walk(tree, _Context(market, columns, factors, deadline))

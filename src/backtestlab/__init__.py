@@ -18,6 +18,7 @@ metrics::
 """
 
 from backtestlab.backtest import BacktestResult, BacktestSettings, pnl_parts, run
+from backtestlab.deadline import RunTimeout
 from backtestlab.formula import FormulaError, in_words, parse
 from backtestlab.guide import EXAMPLES, TUTORIAL, Example, TutorialStep
 from backtestlab.hedge import HedgeMode
@@ -40,6 +41,7 @@ __all__ = [
     "LuckReport",
     "MarketHistory",
     "Metrics",
+    "RunTimeout",
     "SplitMetrics",
     "TutorialStep",
     "bundled_history",

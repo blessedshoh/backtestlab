@@ -6,6 +6,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from backtestlab.backtest import BacktestResult, BacktestSettings, run_shared, shared_factors
+from backtestlab.deadline import check_deadline
 from backtestlab.luck.bootstrap import MAX_PATHS, BootstrapResult, bootstrap
 from backtestlab.luck.deflated import Attempts, DeflatedSharpe, deflated_sharpe
 from backtestlab.luck.sensitivity import Sensitivity, sensitivity
@@ -42,6 +43,8 @@ def luck_report(
     n_bootstrap: int = 1000,
     n_random: int = 1000,
     seed: int = 0,
+    *,
+    deadline: float | None = None,
 ) -> LuckReport:
     r"""Run the backtest, then the bootstrap, random shifts, deflated Sharpe and sensitivity.
 
@@ -57,18 +60,26 @@ def luck_report(
     Romano (1994) for the bootstrap, Bailey and Lopez de Prado (2014) for the deflated
     Sharpe.
 
+    ``deadline`` is an optional ``time.monotonic()`` instant (:mod:`backtestlab.deadline`)
+    handed to the run and to every stage: checked before each formula node, each chunk of
+    bootstrap paths, each random strategy and each sensitivity variant, so the report
+    stops within about one step of it. ``None`` checks nothing and changes no number.
+
     Raises
     ------
     ValueError
         If ``n_bootstrap`` or ``n_random`` is not an int from 1 to 1,000 (a bool is not).
+    RunTimeout
+        If ``deadline`` passes before the report is done; nothing partial is returned.
     """
     _check_count("n_bootstrap", n_bootstrap, MAX_PATHS)
     _check_count("n_random", n_random, MAX_SHIFTS)
     children = [int(c.generate_state(1)[0]) for c in np.random.SeedSequence(seed).spawn(4)]
     seeds, shift_int = children[:3], children[3]
 
+    check_deadline(deadline)
     shared = shared_factors(market, settings)  # fitted once, for the run and 27 variants
-    result = run_shared(market, settings, shared)
+    result = run_shared(market, settings, shared, deadline=deadline)
     summary = split_metrics(result)
     start = live_start(result.positions)
     live = np.isfinite(result.pnl)
@@ -81,12 +92,13 @@ def luck_report(
             tuple(d for d, keep in zip(result.days, mask, strict=True) if keep),
             n_paths=n_bootstrap,
             seed=s,
+            deadline=deadline,
         )
         for mask, s in zip(masks, seeds, strict=True)
     )
-    random = random_shifts(result, market, n_shifts=n_random, seed=shift_int)
+    random = random_shifts(result, market, n_shifts=n_random, seed=shift_int, deadline=deadline)
     deflated = deflated_sharpe(result.pnl[masks[0]], attempts)
-    sens = sensitivity(market, settings, shared)
+    sens = sensitivity(market, settings, shared, deadline=deadline)
     judged = verdict(
         summary.in_sample.sharpe,
         summary.out_of_sample.sharpe,

@@ -6,6 +6,7 @@ Expected values come from direct library calls (``luck_report``, ``run``, ``eval
 
 import json
 import math
+import time
 from collections.abc import Mapping
 from datetime import date
 from pathlib import Path
@@ -219,6 +220,12 @@ def test_run_days_and_pnl(served: str, direct: LuckReport) -> None:
     assert body["pnl"][-1] is None  # tomorrow is unknown
     live = [x if math.isfinite(x) else None for x in result.pnl[start:].tolist()]
     assert body["pnl"][start:] == live
+
+
+def test_a_far_deadline_changes_nothing(served: str, market: MarketHistory) -> None:
+    """With an hour to spare the answer is the same text, byte for byte, as with no limit."""
+    limited = strict(handle("run", run_payload(), market, deadline=time.monotonic() + 3600.0))
+    assert limited == served
 
 
 def test_run_keys_are_camel_case(served: str) -> None:

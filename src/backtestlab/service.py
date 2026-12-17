@@ -17,7 +17,10 @@ message names the key and the value; a formula that does not parse is an answer 
 ``check`` (``{"error": ...}``) but a ``PayloadError`` of ``run``.
 
 The visitor sets neither the compute size nor the seed: ``run`` always draws
-``N_BOOTSTRAP`` bootstrap paths and ``N_RANDOM`` random strategies from ``SEED``.
+``N_BOOTSTRAP`` bootstrap paths and ``N_RANDOM`` random strategies from ``SEED``. The
+caller may give ``handle`` a ``deadline`` (a ``time.monotonic()`` instant); a ``run`` that
+passes it stops within about one operator's time and raises :class:`RunTimeout`, which is
+not a ``PayloadError``: the payload was fine, the run was too long.
 
 References
 ----------
@@ -37,6 +40,7 @@ import numpy as np
 from bondlab.data.treasury import Tenor, TreasuryDay
 
 from backtestlab.backtest import BacktestSettings, run
+from backtestlab.deadline import RunTimeout
 from backtestlab.formula.evaluate import evaluate
 from backtestlab.formula.language import FIELDS, OPERATORS
 from backtestlab.formula.parser import MAX_CHARACTERS, MAX_NODES, MAX_WINDOW, FormulaError, parse
@@ -58,6 +62,7 @@ __all__ = [
     "ROUTES",
     "SEED",
     "PayloadError",
+    "RunTimeout",
     "handle",
     "top_up",
 ]
@@ -77,7 +82,8 @@ WORKED_TENORS = ("2 Yr", "5 Yr", "10 Yr")
 WORKED_HEDGE: HedgeMode = "parallel"
 
 COST_BP_MAX = 10.0
-"""The highest cost, in bp of yield, a visitor may set (the lab's slider runs 0 to 10)."""
+"""The highest cost, in bp of yield, a run accepts. The lab's slider runs 0 to 5; the API
+accepts up to 10, so a request may go further than the slider but not without limit."""
 
 _LABELS = tuple(t.label for t in UNIVERSE)
 _HEDGES: tuple[HedgeMode, ...] = get_args(HedgeMode)
@@ -227,7 +233,13 @@ def _last_day(market: MarketHistory) -> str:
 # -- routes ------------------------------------------------------------------------------
 
 
-def handle(route: str, payload: Mapping[str, object], market: MarketHistory) -> dict[str, object]:
+def handle(
+    route: str,
+    payload: Mapping[str, object],
+    market: MarketHistory,
+    *,
+    deadline: float | None = None,
+) -> dict[str, object]:
     """Answer one API route with strict JSON; every number is the library's.
 
     ``language`` takes ``{}``; ``check`` takes ``{formula}``; ``run`` takes ``{formula,
@@ -235,12 +247,19 @@ def handle(route: str, payload: Mapping[str, object], market: MarketHistory) -> 
     carries ``lastDay``, the market's last stored day. See the module docstring for the
     JSON form, and the README's "Service" section for each response's keys.
 
+    ``deadline`` is an optional ``time.monotonic()`` instant that bounds a ``run``: it is
+    handed to ``luck_report`` (:mod:`backtestlab.deadline`). ``language`` and ``check`` do
+    a fixed, small amount of work and do not read it. ``None`` checks nothing and the
+    answer is unchanged.
+
     Raises
     ------
     PayloadError
         For an unknown route, a payload that is not an object, or one with a missing or
         unknown key, a wrong type or a value out of range; the message names the key and
         the value.
+    RunTimeout
+        If a ``run`` passes ``deadline``; nothing partial is returned.
 
     References
     ----------
@@ -254,10 +273,12 @@ def handle(route: str, payload: Mapping[str, object], market: MarketHistory) -> 
     if not isinstance(payload_object, Mapping):
         msg = f"the {route} payload must be a JSON object; received {_shown(payload_object)}"
         raise PayloadError(msg)
-    return handler(payload, market)
+    return handler(payload, market, deadline)
 
 
-def _language(payload: Mapping[str, object], market: MarketHistory) -> dict[str, object]:
+def _language(
+    payload: Mapping[str, object], market: MarketHistory, _deadline: float | None
+) -> dict[str, object]:
     """Answer ``language``: the vocabulary, the guide's examples, the limits, the worked day."""
     _keys(payload, (), "the language request")
     return {
@@ -315,7 +336,9 @@ def _error_name(error: FormulaError) -> str | None:
     return None
 
 
-def _check(payload: Mapping[str, object], market: MarketHistory) -> dict[str, object]:
+def _check(
+    payload: Mapping[str, object], market: MarketHistory, _deadline: float | None
+) -> dict[str, object]:
     """Answer ``check``: the formula read back, or where and why it does not parse."""
     _keys(payload, ("formula",), "the check request")
     text = _string(payload["formula"], "formula")
@@ -422,7 +445,9 @@ def _attempts(value: object) -> Attempts:
         raise PayloadError(msg) from error
 
 
-def _run(payload: Mapping[str, object], market: MarketHistory) -> dict[str, object]:
+def _run(
+    payload: Mapping[str, object], market: MarketHistory, deadline: float | None
+) -> dict[str, object]:
     """``luck_report`` for the settings, at ``N_BOOTSTRAP``, ``N_RANDOM`` and ``SEED``."""
     _keys(payload, _RUN_KEYS, "the run request")
     text, tree = _formula(payload["formula"])
@@ -437,7 +462,7 @@ def _run(payload: Mapping[str, object], market: MarketHistory) -> dict[str, obje
         delay=_delay(payload["delay"]),
     )
     attempts = _attempts(payload["attempts"])
-    report = luck_report(market, settings, attempts, N_BOOTSTRAP, N_RANDOM, SEED)
+    report = luck_report(market, settings, attempts, N_BOOTSTRAP, N_RANDOM, SEED, deadline=deadline)
     result = report.result
     start = live_start(result.positions)
     first_live = len(result.days) if start is None else start
@@ -462,7 +487,10 @@ def _run(payload: Mapping[str, object], market: MarketHistory) -> dict[str, obje
     }
 
 
-_HANDLERS: dict[str, Callable[[Mapping[str, object], MarketHistory], dict[str, object]]] = {
+_Handler: TypeAlias = Callable[
+    [Mapping[str, object], MarketHistory, float | None], dict[str, object]
+]
+_HANDLERS: dict[str, _Handler] = {
     "language": _language,
     "check": _check,
     "run": _run,
