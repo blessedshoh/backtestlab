@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "backtestlab"
-version = "0.1.0"
+version = "0.1.1"
 description = "A typed rates backtester built on bondlab: formula signals, DV01-sized books, hedges."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -28,7 +28,7 @@ classifiers = [
 dependencies = [
     "numpy>=2.1",
     "scipy>=1.14.1",
-    "bondlab @ https://github.com/blessedshoh/bondlab/archive/refs/tags/v0.3.1.tar.gz",
+    "bondlab @ https://github.com/blessedshoh/bondlab/archive/refs/tags/v0.3.2.tar.gz",
 ]
 
 [tool.hatch.metadata]

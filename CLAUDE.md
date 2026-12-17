@@ -9,7 +9,7 @@ this repo.
 ## Rules
 
 - MIT, Copyright (c) 2026 Shohruh; same text as `bondlab/LICENSE`.
-- Runtime dependencies: `numpy>=2.1`, `scipy>=1.14.1`, `bondlab` (pinned to the v0.3.1 tag).
+- Runtime dependencies: `numpy>=2.1`, `scipy>=1.14.1`, `bondlab` (pinned to the v0.3.2 tag).
   Nothing else without the owner's sign-off.
 - `mypy --strict`, no `# type: ignore`, no overrides. `[tool.mypy]` and `[tool.ruff]` are bondlab's.
 - Value objects are `@dataclass(frozen=True, slots=True)`; dates are `datetime.date`.
