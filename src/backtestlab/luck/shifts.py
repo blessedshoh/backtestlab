@@ -20,6 +20,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from backtestlab.backtest import BacktestResult, pnl_parts
+from backtestlab.deadline import check_deadline
 from backtestlab.market import MarketHistory
 from backtestlab.metrics import live_start, pnl_stats
 from backtestlab.universe import select
@@ -87,6 +88,8 @@ def random_shifts(
     n_shifts: int = MAX_SHIFTS,
     seed: int = 0,
     min_offset: int = 252,
+    *,
+    deadline: float | None = None,
 ) -> ShiftResult:
     r"""Compare the strategy's Sharpe with that of circularly shifted copies of itself.
 
@@ -109,10 +112,15 @@ def random_shifts(
     the permutation test on time order of Good [1], with a circular rather than a free
     permutation so that the strategy's holding pattern survives.
 
+    ``deadline`` is an optional ``time.monotonic()`` instant, checked before each shifted
+    strategy (:mod:`backtestlab.deadline`); ``None`` checks nothing and changes no number.
+
     Raises
     ------
     ValueError
         If ``n_shifts`` is not 1 to 1,000 or ``min_offset`` is not at least 1.
+    RunTimeout
+        If ``deadline`` passes before the last shifted strategy is priced.
 
     References
     ----------
@@ -153,6 +161,7 @@ def random_shifts(
     length = len(market.days) - 1 - start
     sharpes = {name: np.full(n_shifts, math.nan) for name in periods}
     for j, offset in enumerate(_offsets(length, min_offset, n_shifts, seed)):
+        check_deadline(deadline)
         pnl = _shifted_book(result, market, start, int(offset))[1][0]
         for name in real:
             sharpes[name][j] = pnl_stats(pnl[periods[name]]).sharpe

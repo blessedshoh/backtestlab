@@ -26,6 +26,7 @@ from datetime import date
 import numpy as np
 from numpy.typing import NDArray
 
+from backtestlab.deadline import check_deadline
 from backtestlab.metrics import pnl_stats
 
 Array = NDArray[np.float64]
@@ -230,6 +231,8 @@ def bootstrap(
     n_paths: int = 1000,
     seed: int = 0,
     mean_block: float | None = None,
+    *,
+    deadline: float | None = None,
 ) -> BootstrapResult:
     r"""Resample one period's live P/L and return the spread of its statistics.
 
@@ -247,6 +250,14 @@ def bootstrap(
     With fewer than 2 days nothing can be resampled: every number is ``nan`` and ``reason``
     says why. See Politis and Romano [1], Politis and White [2] and Patton, Politis and
     White [3].
+
+    ``deadline`` is an optional ``time.monotonic()`` instant, checked before each chunk of
+    100 paths (:mod:`backtestlab.deadline`); ``None`` checks nothing and changes no number.
+
+    Raises
+    ------
+    RunTimeout
+        If ``deadline`` passes before the last chunk of paths is drawn.
 
     References
     ----------
@@ -276,6 +287,7 @@ def bootstrap(
     drawdown = np.empty(n_paths)
     at_ends = np.empty((n_paths, len(ends)))
     for start in range(0, n_paths, _CHUNK):
+        check_deadline(deadline)
         count = min(_CHUNK, n_paths - start)
         paths = pnl[stationary_indices(n, block, count, rng)]
         for row, path in enumerate(paths):

@@ -151,11 +151,13 @@ minversion = "8.0"
 # so the exercises can import `tests.test_*` and `exercises.*`.
 testpaths = ["tests"]
 pythonpath = ["."]
-# The walkthroughs are opt-in (`pytest -m walkthroughs`): they run the notebooks on the
-# full history. A later `-m` on the command line replaces this one.
-addopts = ["--strict-markers", "--strict-config", "-m", "not walkthroughs"]
+# The walkthroughs (`pytest -m walkthroughs`) and the slow tests (`pytest -m slow`) are
+# opt-in: they run the notebooks on the full history, or build the wheel. A later `-m` on
+# the command line replaces this one.
+addopts = ["--strict-markers", "--strict-config", "-m", "not walkthroughs and not slow"]
 markers = [
     "walkthroughs: executes the notebooks in walkthroughs/ (needs the walkthroughs group).",
+    "slow: builds the wheel with pip (fetches the build backend).",
     "edge: limits and awkward data. Skip with -m 'not edge' while working on an exercise.",
 ]
 filterwarnings = ["error"]

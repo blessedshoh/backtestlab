@@ -16,6 +16,7 @@ import math
 from dataclasses import dataclass
 
 from backtestlab.backtest import BacktestSettings, SharedFactors, run_shared, shared_factors
+from backtestlab.deadline import check_deadline
 from backtestlab.formula import FormulaError, numbers, parse, replace_numbers, to_text
 from backtestlab.formula.tree import window_ordinals
 from backtestlab.market import MarketHistory
@@ -67,7 +68,11 @@ def _value(base: float, k: int, *, is_window: bool) -> float:
 
 
 def sensitivity(
-    market: MarketHistory, settings: BacktestSettings, shared: SharedFactors | None = None
+    market: MarketHistory,
+    settings: BacktestSettings,
+    shared: SharedFactors | None = None,
+    *,
+    deadline: float | None = None,
 ) -> Sensitivity:
     r"""Vary each of the first three numbers of the formula, one at a time, over 9 values.
 
@@ -83,6 +88,15 @@ def sensitivity(
     on the formula's numbers, so they are fitted once, or taken from ``shared``
     (:func:`backtestlab.backtest.shared_factors` of the same market and settings), and
     reused by every variant; each Sharpe is bit-identical to ``run`` on that variant.
+
+    ``deadline`` is an optional ``time.monotonic()`` instant, checked before each variant
+    and inside its run (:mod:`backtestlab.deadline`); ``None`` checks nothing and changes
+    no number.
+
+    Raises
+    ------
+    RunTimeout
+        If ``deadline`` passes before the last variant is run.
 
     References
     ----------
@@ -111,6 +125,7 @@ def sensitivity(
         values = tuple(_value(number.value, k, is_window=is_window) for k in range(STEPS))
         sharpes: list[float] = []
         for value in values:
+            check_deadline(deadline)
             text = to_text(replace_numbers(tree, {number.ordinal: value}))
             try:
                 variant = parse(text)
@@ -125,7 +140,8 @@ def sensitivity(
                 split=settings.split,
                 delay=settings.delay,
             )
-            sharpes.append(split_metrics(run_shared(market, varied, shared)).in_sample.sharpe)
+            varied_run = run_shared(market, varied, shared, deadline=deadline)
+            sharpes.append(split_metrics(varied_run).in_sample.sharpe)
         lines.append(
             SensitivityLine(number.ordinal, number.value, is_window, values, tuple(sharpes), "")
         )

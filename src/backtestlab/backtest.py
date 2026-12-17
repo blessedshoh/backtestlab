@@ -22,6 +22,7 @@ from typing import Literal, get_args
 import numpy as np
 from numpy.typing import NDArray
 
+from backtestlab.deadline import check_deadline
 from backtestlab.factors import TrailingFactors, trailing_factors
 from backtestlab.formula.evaluate import evaluate_with_factors, uses_factors
 from backtestlab.formula.parser import parse
@@ -103,7 +104,9 @@ def _shift(target: Array, delay: int) -> Array:
     return held
 
 
-def run(market: MarketHistory, settings: BacktestSettings) -> BacktestResult:
+def run(
+    market: MarketHistory, settings: BacktestSettings, *, deadline: float | None = None
+) -> BacktestResult:
     r"""Run the formula over the history and return positions and dollar P/L.
 
     With :math:`h_{d,i}` the held DV01 in $ per bp and :math:`n_{d,i} = h_{d,i} /
@@ -126,19 +129,25 @@ def run(market: MarketHistory, settings: BacktestSettings) -> BacktestResult:
     ``pnl_parts`` of the held positions (Fabozzi [1]; delay and costs after Grinold and
     Kahn [2]).
 
+    ``deadline`` is an optional ``time.monotonic()`` instant, checked before the work and
+    before every formula node (:mod:`backtestlab.deadline`); ``None`` checks nothing and
+    changes no number.
+
     Raises
     ------
     FormulaError
         If the formula text does not parse or does not evaluate.
     ValueError
         If the hedge needs more maturities than are selected (naming the mode and count).
+    RunTimeout
+        If ``deadline`` passes before the formula is evaluated.
 
     References
     ----------
     .. [1] Fabozzi, *Fixed Income Mathematics*, 4th ed., ch. 4.
     .. [2] Grinold and Kahn, *Active Portfolio Management*, 2nd ed., ch. 16.
     """
-    return _run(market, settings, None)
+    return _run(market, settings, None, deadline)
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -184,7 +193,11 @@ def shared_factors(market: MarketHistory, settings: BacktestSettings) -> SharedF
 
 
 def run_shared(
-    market: MarketHistory, settings: BacktestSettings, shared: SharedFactors
+    market: MarketHistory,
+    settings: BacktestSettings,
+    shared: SharedFactors,
+    *,
+    deadline: float | None = None,
 ) -> BacktestResult:
     """Return ``run(market, settings)``, reusing the factors fitted in ``shared``.
 
@@ -198,6 +211,8 @@ def run_shared(
         If ``shared`` was made for another market or other maturities (naming both).
     FormulaError
         As :func:`run`.
+    RunTimeout
+        As :func:`run`, for ``deadline``.
     """
     columns = select(settings.tenors)
     if shared.market is not market or shared.columns != columns:
@@ -206,20 +221,26 @@ def run_shared(
             f"or other maturities; these settings select columns {columns}"
         )
         raise ValueError(msg)
-    return _run(market, settings, shared.factors)
+    return _run(market, settings, shared.factors, deadline)
 
 
 def _run(
-    market: MarketHistory, settings: BacktestSettings, factors: TrailingFactors | None
+    market: MarketHistory,
+    settings: BacktestSettings,
+    factors: TrailingFactors | None,
+    deadline: float | None,
 ) -> BacktestResult:
     """Do :func:`run`, with the trailing factors given (or ``None``: fitted if needed)."""
+    check_deadline(deadline)
     columns = select(settings.tenors)
     labels = tuple(UNIVERSE[i].label for i in columns)
     tree = parse(settings.formula)
     in_formula, in_hedge = _factor_needs(tree, settings, columns)
     if factors is None and (in_formula or in_hedge):
         factors = trailing_factors(market, columns)
-    raw = evaluate_with_factors(tree, market, columns, factors if in_formula else None)
+    raw = evaluate_with_factors(
+        tree, market, columns, factors if in_formula else None, deadline=deadline
+    )
     target = size(hedge(raw, settings.hedge, factors if in_hedge else None, labels), BOOK_DV01)
     held = _shift(target, settings.delay)
 

@@ -33,6 +33,11 @@ NAMES = (
     "luck_report",
     "LuckReport",
     "Attempts",
+    "EXAMPLES",
+    "TUTORIAL",
+    "Example",
+    "TutorialStep",
+    "RunTimeout",
 )
 
 
@@ -105,6 +110,12 @@ def test_pnl_parts_rejects_bad_columns(
     """Columns are universe column numbers as ``select`` gives them; nothing else is read."""
     with pytest.raises(ValueError, match=match):
         engine.pnl_parts(np.zeros((6, len(columns))), small_market, columns, 0.0)
+
+
+def test_run_timeout_is_not_a_payload_error() -> None:
+    """A run that took too long is not a bad request: no ``ValueError`` handler catches it."""
+    assert issubclass(backtestlab.RunTimeout, Exception)
+    assert not issubclass(backtestlab.RunTimeout, ValueError)
 
 
 def test_delay_defaults_to_one() -> None:
