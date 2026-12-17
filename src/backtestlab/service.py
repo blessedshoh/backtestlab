@@ -61,6 +61,7 @@ __all__ = [
     "N_RANDOM",
     "ROUTES",
     "SEED",
+    "ContinuityError",
     "PayloadError",
     "RunTimeout",
     "handle",
@@ -97,6 +98,15 @@ _HUGE = 10**18  # an integer beyond this is shown by its size, not its digits
 
 class PayloadError(ValueError):
     """A malformed request payload or history body; the message names the key and value."""
+
+
+class ContinuityError(PayloadError):
+    """A history body that does not follow on from the stored history.
+
+    Raised by :func:`top_up` when the body leaves out the stored last day or disagrees with
+    it. The message holds only ISO dates, a universe tenor label and numbers (every day in
+    the body is checked as an ISO date first), so a caller may log it whole.
+    """
 
 
 # -- reading the payload -----------------------------------------------------------------
@@ -503,9 +513,12 @@ def top_up(market: MarketHistory, body: Mapping[str, object]) -> MarketHistory:
     PayloadError
         If the body is malformed: not an object, a missing key, a universe tenor missing from or
         repeated in ``tenors``, a day that is not ``YYYY-MM-DD``, a row of the wrong length, a yield
-        that is not a finite number or ``null``, or newer days out of order; or if the body does
-        not contain the stored last day, or its yields for that day differ from the stored ones.
-        The message names the key and the value, or the day and the tenor.
+        that is not a finite number or ``null``, or newer days out of order. The message names
+        the key and the value.
+    ContinuityError
+        A :class:`PayloadError` raised if the body does not contain the stored last day, or
+        its yields for that day differ from the stored ones. The message names the day and the
+        tenor.
 
     References
     ----------
@@ -580,7 +593,7 @@ def _require_overlap(
             f"field 'days' ({shown}) must include the stored last day {last}, "
             "so the new days follow on without a gap"
         )
-        raise PayloadError(msg)
+        raise ContinuityError(msg)
     for column, tenor in enumerate(UNIVERSE):
         stored = float(market.yields[-1, column])
         if math.isnan(stored):
@@ -593,7 +606,7 @@ def _require_overlap(
                 f"at tenor {tenor.label!r}: "
                 f"stored {stored:g}, received {shown_got}"
             )
-            raise PayloadError(msg)
+            raise ContinuityError(msg)
 
 
 def _decimals(row: Sequence[object], columns: Mapping[Tenor, int], i: int) -> dict[Tenor, float]:

@@ -33,7 +33,7 @@ from backtestlab.formula.language import FIELDS, OPERATORS
 from backtestlab.formula.tree import to_text
 from backtestlab.luck.report import LuckReport
 from backtestlab.metrics import live_start
-from backtestlab.service import ROUTES, PayloadError, handle, top_up
+from backtestlab.service import ROUTES, ContinuityError, PayloadError, handle, top_up
 from backtestlab.storage import load_history, save_history
 
 SPLIT = date(2010, 1, 1)
@@ -492,7 +492,9 @@ def test_top_up_rejects_a_body_that_starts_after_the_last_day(
     market: MarketHistory, tmp_path: Path
 ) -> None:
     stored = _first(market, 300, tmp_path)
-    with pytest.raises(PayloadError, match=rf"must include the stored last day {market.days[299]}"):
+    with pytest.raises(
+        ContinuityError, match=rf"must include the stored last day {market.days[299]}"
+    ):
         top_up(stored, _body(market, range(300, 303)))  # a hole: day 299 is not in the body
     with pytest.raises(PayloadError, match="must include the stored last day"):
         top_up(stored, _body(market, range(310, 315)))
@@ -507,7 +509,7 @@ def test_top_up_rejects_an_overlap_day_that_differs(market: MarketHistory, tmp_p
     rows = body["yields"]
     assert isinstance(rows, list)
     rows[0][column] += 0.01  # one basis point (percent units)
-    with pytest.raises(PayloadError, match=rf"{market.days[299]}.*'5 Yr'"):
+    with pytest.raises(ContinuityError, match=rf"{market.days[299]}.*'5 Yr'"):
         top_up(stored, body)
     rows[0][column] = None  # a null where a value is stored is a mismatch too
     with pytest.raises(PayloadError, match=r"'5 Yr'.*received null"):
