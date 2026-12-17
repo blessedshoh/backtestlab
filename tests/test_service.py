@@ -457,7 +457,7 @@ def _body(history: MarketHistory, rows: range) -> dict[str, object]:
 
 def test_top_up(market: MarketHistory, tmp_path: Path) -> None:
     stored = _first(market, 300, tmp_path)
-    extended = top_up(stored, _body(market, range(300, 303)))
+    extended = top_up(stored, _body(market, range(299, 303)))
     assert extended.days == market.days[:303]
     for name in ("total", "dv01"):
         got, want = getattr(extended, name), getattr(market, name)
@@ -472,13 +472,50 @@ def test_top_up(market: MarketHistory, tmp_path: Path) -> None:
 
 def test_top_up_reads_a_null_as_absent(market: MarketHistory, tmp_path: Path) -> None:
     stored = _first(market, 300, tmp_path)
-    body = _body(market, range(300, 302))
+    body = _body(market, range(299, 302))
     rows = body["yields"]
     assert isinstance(rows, list)
-    rows[1][BONDS_TENORS.index("7 Yr")] = None
+    rows[2][BONDS_TENORS.index("7 Yr")] = None
     extended = top_up(stored, body)
     assert math.isnan(extended.yields[301, [t.label for t in UNIVERSE].index("7 Yr")])
     assert extended.yields[301, 0] == pytest.approx(market.yields[301, 0], abs=1e-12)
+
+
+def test_top_up_rejects_a_body_that_starts_after_the_last_day(
+    market: MarketHistory, tmp_path: Path
+) -> None:
+    stored = _first(market, 300, tmp_path)
+    with pytest.raises(PayloadError, match=rf"must include the stored last day {market.days[299]}"):
+        top_up(stored, _body(market, range(300, 303)))  # a hole: day 299 is not in the body
+    with pytest.raises(PayloadError, match="must include the stored last day"):
+        top_up(stored, _body(market, range(310, 315)))
+    with pytest.raises(PayloadError, match="must include the stored last day"):
+        top_up(stored, {**_body(market, range(299, 300)), "days": [], "yields": []})
+
+
+def test_top_up_rejects_an_overlap_day_that_differs(market: MarketHistory, tmp_path: Path) -> None:
+    stored = _first(market, 300, tmp_path)
+    column = BONDS_TENORS.index("5 Yr")
+    body = _body(market, range(299, 303))
+    rows = body["yields"]
+    assert isinstance(rows, list)
+    rows[0][column] += 0.01  # one basis point (percent units)
+    with pytest.raises(PayloadError, match=rf"{market.days[299]}.*'5 Yr'"):
+        top_up(stored, body)
+    rows[0][column] = None  # a null where a value is stored is a mismatch too
+    with pytest.raises(PayloadError, match=r"'5 Yr'.*received null"):
+        top_up(stored, body)
+
+
+def test_top_up_ignores_a_tenor_not_stored_on_the_overlap_day(
+    market: MarketHistory, tmp_path: Path
+) -> None:
+    stored = _first(market, 300, tmp_path)
+    body = _body(market, range(299, 303))
+    rows = body["yields"]
+    assert isinstance(rows, list)
+    rows[0][BONDS_TENORS.index("20 Yr")] = 99.0  # not in the universe
+    assert top_up(stored, body).days == market.days[:303]
 
 
 def _malformed(body: dict[str, object], **changes: object) -> dict[str, object]:
@@ -493,20 +530,27 @@ def _malformed(body: dict[str, object], **changes: object) -> dict[str, object]:
         ({"tenors": [t for t in BONDS_TENORS if t != "5 Yr"]}, r"'tenors'.*'5 Yr'"),
         ({"tenors": [*BONDS_TENORS[:-1], "2 Yr"]}, r"'tenors'.*repeated \['2 Yr'\]"),
         ({"tenors": [*BONDS_TENORS[:-1], 30]}, r"'tenors\[9\]'.*30"),
-        ({"days": ["2026-12-14", "not a day", "2026-12-16"]}, r"'days\[1\]'.*'not a day'"),
+        ({"days": ["2026-12-11", "not a day", "2026-12-16"]}, r"'days\[1\]'.*'not a day'"),
         ({"yields": [[1.0] * 3] * 3}, r"'yields\[0\]'.*3"),
         ({"yields": [[1.0] * 10] * 2}, r"'yields'.*2.*'days'.*3"),
         ({"yields": [["4.1"] * 10] * 3}, r"'yields\[0\]\[0\]'.*'4.1'"),
         ({"yields": [[math.inf] * 10] * 3}, r"'yields\[0\]\[0\]'.*inf"),
         ({"yields": [[10**400] * 10] * 3}, r"'yields\[0\]\[0\]'.*1329 bits"),
-        ({"days": ["2026-12-16", "2026-12-15", "2026-12-17"]}, r"'days'.*2026-12-15"),
+        ({"days": ["2026-12-11", "2026-12-16", "2026-12-15"]}, r"'days'.*2026-12-15"),
     ],
 )
 def test_top_up_rejects_a_malformed_body(
     market: MarketHistory, changes: dict[str, object], pattern: str
 ) -> None:
-    body = _body(market, range(market.days.index(date(2026, 12, 9)), len(market.days)))
-    body["days"] = ["2026-12-14", "2026-12-15", "2026-12-16"]
+    end = len(market.days)
+    base = _body(market, range(end - 2, end))
+    rows = base["yields"]
+    assert isinstance(rows, list)
+    body = {
+        **base,
+        "yields": [rows[-1]] * 3,
+        "days": [market.days[-1].isoformat(), "2026-12-14", "2026-12-15"],
+    }
     with pytest.raises(PayloadError, match=pattern):
         top_up(market, _malformed(body, **changes))
 

@@ -83,6 +83,7 @@ _LABELS = tuple(t.label for t in UNIVERSE)
 _HEDGES: tuple[HedgeMode, ...] = get_args(HedgeMode)
 _DELAYS: dict[int, Literal[0, 1]] = {0: 0, 1: 1}
 _PERCENT = 100.0
+_OVERLAP_TOLERANCE = 1e-9
 _ISO_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", re.ASCII)
 _SHOWN = 60  # characters of a rejected value shown in a message
 _HUGE = 10**18  # an integer beyond this is shown by its size, not its digits
@@ -482,16 +483,21 @@ def top_up(market: MarketHistory, body: Mapping[str, object]) -> MarketHistory:
     one ``yields`` row per day and one entry per tenor. Only the universe's eight tenors
     are read; each day after ``market.days[-1]`` becomes a ``TreasuryDay`` of decimal
     yields (percent / 100, a ``null`` tenor absent), and the result is
-    ``extend_history(market, those days)``. Days on or before the last stored day are
-    skipped; with none after it, ``market`` itself is returned.
+    ``extend_history(market, those days)``. The body must contain the stored last day, and
+    that day's yields must equal the stored ones to 1e-9 in decimal for every universe
+    tenor the history stores on it (a ``null`` where one is stored is a mismatch): that is
+    what shows the new days follow on without a hole, with no holiday calendar. Days on or
+    before the last stored day are then skipped; with none after it, ``market`` itself is
+    returned.
 
     Raises
     ------
     PayloadError
         If the body is malformed: not an object, a missing key, a universe tenor missing from or
         repeated in ``tenors``, a day that is not ``YYYY-MM-DD``, a row of the wrong length, a yield
-        that is not a finite number or ``null``, or newer days out of order. The message
-        names the key and the value.
+        that is not a finite number or ``null``, or newer days out of order; or if the body does
+        not contain the stored last day, or its yields for that day differ from the stored ones.
+        The message names the key and the value, or the day and the tenor.
 
     References
     ----------
@@ -522,8 +528,25 @@ def top_up(market: MarketHistory, body: Mapping[str, object]) -> MarketHistory:
     if len(rows) != len(days):
         msg = f"field 'yields' has {len(rows)} rows but field 'days' has {len(days)} days"
         raise PayloadError(msg)
-    last = market.days[-1]
+    newer, overlap = _read_days(market.days[-1], days, rows, labels, columns)
+    _require_overlap(market, overlap, days)
+    try:
+        return extend_history(market, newer)
+    except ValueError as error:
+        msg = f"field 'days' cannot extend the history: {error}"
+        raise PayloadError(msg) from error
+
+
+def _read_days(
+    last: date,
+    days: Sequence[object],
+    rows: Sequence[object],
+    labels: Sequence[str],
+    columns: Mapping[Tenor, int],
+) -> tuple[list[TreasuryDay], dict[Tenor, float] | None]:
+    """Return the days after ``last`` and the yields of ``last`` itself (``None`` if absent)."""
     newer: list[TreasuryDay] = []
+    overlap: dict[Tenor, float] | None = None
     for i, (text, raw) in enumerate(zip(days, rows, strict=True)):
         day = _iso_day(text, f"days[{i}]")
         row = _list(raw, f"yields[{i}]")
@@ -533,11 +556,36 @@ def top_up(market: MarketHistory, body: Mapping[str, object]) -> MarketHistory:
         yields = _decimals(row, columns, i)
         if day > last:
             newer.append(TreasuryDay(day=day, yields=yields))
-    try:
-        return extend_history(market, newer)
-    except ValueError as error:
-        msg = f"field 'days' cannot extend the history: {error}"
-        raise PayloadError(msg) from error
+        elif day == last:
+            overlap = yields
+    return newer, overlap
+
+
+def _require_overlap(
+    market: MarketHistory, overlap: Mapping[Tenor, float] | None, days: Sequence[object]
+) -> None:
+    """Raise unless the body's row for the stored last day matches the stored yields to 1e-9."""
+    last = market.days[-1]
+    if overlap is None:
+        shown = f"{days[0]}..{days[-1]}" if days else "no days"
+        msg = (
+            f"field 'days' ({shown}) must include the stored last day {last}, "
+            "so the new days follow on without a gap"
+        )
+        raise PayloadError(msg)
+    for column, tenor in enumerate(UNIVERSE):
+        stored = float(market.yields[-1, column])
+        if math.isnan(stored):
+            continue
+        got = overlap.get(tenor)
+        if got is None or abs(got - stored / _PERCENT) > _OVERLAP_TOLERANCE:
+            shown_got = "null" if got is None else f"{got * _PERCENT:g}"
+            msg = (
+                f"field 'yields' differs from the stored history on {last} "
+                f"at tenor {tenor.label!r}: "
+                f"stored {stored:g}, received {shown_got}"
+            )
+            raise PayloadError(msg)
 
 
 def _decimals(row: Sequence[object], columns: Mapping[Tenor, int], i: int) -> dict[Tenor, float]:
